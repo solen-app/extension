@@ -3,7 +3,9 @@
 export const NATIVE_HOST_NAME = "org.solenapp.solen";
 export const EXTENSION_VERSION = "0.8.0";
 export const MIN_EXTENSION_VERSION = "0.7.1";
+export const MIN_HOST_VERSION = "0.7.1";
 export const NATIVE_PROTOCOL_VERSION = 2;
+export const OFFICIAL_SITE_ORIGIN = "https://solenapp.org";
 
 export const CAPABILITY_CHOOSE_VIDEO = "choose_video";
 export const CAPABILITY_SITE_COOKIES = "site_cookies";

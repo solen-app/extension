@@ -39,6 +39,7 @@ def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_pa
             assert "content.js" in names
             assert "shared/batch.js" in names
             assert "shared/cookies.js" in names
+            assert "shared/onboarding.js" in names
             assert "shared/overlay.js" in names
             assert "popup/popup.html" in names
             assert "_locales/zh_CN/messages.json" in names
@@ -1449,3 +1450,155 @@ assert.equal(cookieQueries.length, 0);
         check=False,
     )
     assert result.returncode == 0, f"后台站点 Cookie 与降级模拟测试失败：{result.stderr}"
+
+
+def test_onboarding_four_state_diagnosis_and_url_whitelist() -> None:
+    """验证未就绪四态诊断模型、SemVer 兼容判定、Windows 便携版覆盖切换与官方域名白名单。"""
+    node = shutil.which("node")
+    assert node is not None, "测试需要本机安装 Node.js"
+    module_url = (browser_ext.EXT_SRC / "shared" / "onboarding.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  diagnoseHostStatus,
+  isOfficialGuideUrl,
+  isVersionBelowMinimum,
+  parseSemverTriple,
+  resolveOfficialDownloadUrls,
+}} from {json.dumps(module_url)};
+
+assert.deepEqual(parseSemverTriple("0.8.0"), [0, 8, 0]);
+assert.deepEqual(parseSemverTriple("1.2.3-rc.1+build7"), [1, 2, 3]);
+assert.deepEqual(parseSemverTriple("0.7"), [0, 7, 0]);
+assert.equal(parseSemverTriple(""), null);
+assert.equal(parseSemverTriple("v0.8.0"), null);
+
+assert.equal(isVersionBelowMinimum("0.7.0", "0.7.1"), true);
+assert.equal(isVersionBelowMinimum("0.7.1", "0.7.1"), false);
+assert.equal(isVersionBelowMinimum("0.8.0", "0.7.1"), false);
+assert.equal(isVersionBelowMinimum("invalid", "0.7.1"), true);
+
+const macZhUrls = resolveOfficialDownloadUrls({{
+  platformOs: "mac",
+  browser: "firefox",
+  uiLanguage: "zh_CN",
+}});
+assert.equal(macZhUrls.directInstallerUrl, "https://solenapp.org/dl/macos");
+assert.equal(macZhUrls.downloadPageUrl, "https://solenapp.org/zh/download");
+assert.equal(macZhUrls.extensionUpdateUrl, "https://solenapp.org/zh/extensions/firefox");
+
+const twZhUrls = resolveOfficialDownloadUrls({{
+  platformOs: "mac",
+  browser: "chrome",
+  uiLanguage: "zh_TW",
+}});
+assert.equal(twZhUrls.downloadPageUrl, "https://solenapp.org/zh/download");
+
+const winEnUrls = resolveOfficialDownloadUrls({{
+  platformOs: "win",
+  browser: "edge",
+  uiLanguage: "en-US",
+}});
+assert.equal(winEnUrls.directInstallerUrl, "https://solenapp.org/dl/windows");
+assert.equal(winEnUrls.downloadPageUrl, "https://solenapp.org/download");
+assert.equal(winEnUrls.extensionUpdateUrl, "https://solenapp.org/extensions/edge");
+
+assert.equal(isOfficialGuideUrl("https://solenapp.org/dl/macos"), true);
+assert.equal(isOfficialGuideUrl("https://solenapp.org/zh/download"), true);
+assert.equal(isOfficialGuideUrl("https://user:pass@solenapp.org/dl/macos"), false);
+assert.equal(isOfficialGuideUrl("http://solenapp.org/download"), false);
+assert.equal(isOfficialGuideUrl("https://solenapp.org.evil.example/dl/macos"), false);
+assert.equal(isOfficialGuideUrl("javascript:alert(1)"), false);
+
+// 1. 未安装桌面端
+const dNotInstalled = diagnoseHostStatus({{
+  host: {{ reachable: false, appRunning: false, lastError: "Specified native messaging host not found." }},
+  platformOs: "mac",
+  browser: "chrome",
+  uiLanguage: "zh-CN",
+}});
+assert.equal(dNotInstalled.state, "not_installed");
+assert.equal(dNotInstalled.canSwitchPortableGuide, false);
+assert.equal(dNotInstalled.directInstallerUrl, "https://solenapp.org/dl/macos");
+
+// 2. 已安装但未启动
+const dNotRunning = diagnoseHostStatus({{
+  host: {{ reachable: true, appRunning: false, hostVersion: "0.8.0", minExtensionVersion: "0.7.1" }},
+  extensionVersion: "0.8.0",
+  platformOs: "linux",
+}});
+assert.equal(dNotRunning.state, "app_not_running");
+assert.equal(dNotRunning.hostVersion, "0.8.0");
+
+// 3. Windows 便携版未注册（自动识别路径启动失败 + 手动双向切换覆盖）
+const dWinAutoPortable = diagnoseHostStatus({{
+  host: {{ reachable: false, appRunning: false, lastError: "Failed to start native messaging host." }},
+  platformOs: "win",
+}});
+assert.equal(dWinAutoPortable.state, "windows_portable_unregistered");
+assert.equal(dWinAutoPortable.canSwitchPortableGuide, true);
+
+const dWinForceInstall = diagnoseHostStatus({{
+  host: {{ reachable: false, appRunning: false, lastError: "Failed to start native messaging host." }},
+  platformOs: "win",
+  portableMode: false,
+}});
+assert.equal(dWinForceInstall.state, "not_installed");
+assert.equal(dWinForceInstall.canSwitchPortableGuide, true);
+
+const dWinForcePortable = diagnoseHostStatus({{
+  host: {{ reachable: false, appRunning: false, lastError: "Specified native messaging host not found." }},
+  platformOs: "win",
+  portableMode: true,
+}});
+assert.equal(dWinForcePortable.state, "windows_portable_unregistered");
+
+// 4. 版本低于最低兼容线（宿主过低、缺失 hostVersion vs 扩展过低）
+const dHostOld = diagnoseHostStatus({{
+  host: {{ reachable: true, appRunning: true, hostVersion: "0.6.4", minExtensionVersion: "0.7.1" }},
+  extensionVersion: "0.8.0",
+  minHostVersion: "0.7.1",
+  uiLanguage: "en",
+}});
+assert.equal(dHostOld.state, "version_outdated");
+assert.equal(dHostOld.outdatedSide, "host");
+assert.equal(dHostOld.currentVersion, "v0.6.4");
+assert.equal(dHostOld.requiredVersion, "v0.7.1");
+assert.equal(dHostOld.primaryUrl, "https://solenapp.org/download");
+
+const dHostMissingVer = diagnoseHostStatus({{
+  host: {{ reachable: true, appRunning: true, hostVersion: "", minExtensionVersion: "0.7.1" }},
+  extensionVersion: "0.8.0",
+  minHostVersion: "0.7.1",
+}});
+assert.equal(dHostMissingVer.state, "version_outdated");
+assert.equal(dHostMissingVer.outdatedSide, "host");
+assert.equal(dHostMissingVer.currentVersion, "—");
+assert.equal(dHostMissingVer.requiredVersion, "v0.7.1");
+
+const dExtOld = diagnoseHostStatus({{
+  host: {{ reachable: true, appRunning: true, hostVersion: "1.0.0", minExtensionVersion: "0.9.0" }},
+  extensionVersion: "0.8.0",
+  browser: "firefox",
+  uiLanguage: "zh_TW",
+}});
+assert.equal(dExtOld.state, "version_outdated");
+assert.equal(dExtOld.outdatedSide, "extension");
+assert.equal(dExtOld.currentVersion, "v0.8.0");
+assert.equal(dExtOld.requiredVersion, "v0.9.0");
+assert.equal(dExtOld.primaryUrl, "https://solenapp.org/zh/extensions/firefox");
+
+// 5. 正常就绪
+const dReady = diagnoseHostStatus({{
+  host: {{ reachable: true, appRunning: true, hostVersion: "0.8.0", minExtensionVersion: "0.7.1" }},
+  extensionVersion: "0.8.0",
+}});
+assert.equal(dReady.state, "ready");
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"四态引导诊断单元测试失败：{result.stderr}"

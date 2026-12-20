@@ -18,13 +18,20 @@
       </div>
     </header>
 
-    <section id="status-card" class="panel status-card">
+    <section id="status-card" class="panel status-card" data-onboarding-state="unknown">
       <div class="status-row">
         <span id="status-dot" class="dot"></span>
         <div class="status-text">
           <div id="status-title" class="status-title"></div>
           <div id="status-detail" class="status-detail"></div>
         </div>
+      </div>
+      <div id="onboarding-guide" class="onboarding-guide hidden">
+        <div class="onboarding-actions">
+          <button id="btn-guide-primary" class="btn btn-primary btn-compact hidden" type="button"></button>
+          <button id="btn-guide-secondary" class="btn btn-secondary btn-compact hidden" type="button"></button>
+        </div>
+        <button id="btn-guide-switch-portable" class="btn-link onboarding-switch hidden" type="button"></button>
       </div>
       <div id="incognito-banner" class="incognito-banner hidden"></div>
       <div id="site-overlay-row" class="site-toggle-row hidden">

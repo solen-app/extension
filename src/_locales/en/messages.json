@@ -285,5 +285,99 @@
   "overlayDefaultSilentHint": {
     "message": "Muted by default on workspace & meeting sites",
     "description": "Hint shown in popup for sites muted by default"
+  },
+  "platformMac": {
+    "message": "macOS",
+    "description": "macOS platform display name"
+  },
+  "platformWin": {
+    "message": "Windows",
+    "description": "Windows platform display name"
+  },
+  "platformLinux": {
+    "message": "Linux",
+    "description": "Linux platform display name"
+  },
+  "statusNotInstalled": {
+    "message": "Solen desktop app not installed",
+    "description": "Status title when Solen desktop is not installed"
+  },
+  "statusNotInstalledDetail": {
+    "message": "Install and launch Solen to connect automatically. Browser downloads remain unaffected meanwhile.",
+    "description": "Guidance when Solen desktop is not installed"
+  },
+  "btnDownloadAppForOs": {
+    "message": "Download Solen for $OS$",
+    "placeholders": {
+      "os": { "content": "$1" }
+    }
+  },
+  "btnOpenDownloadPage": {
+    "message": "All downloads",
+    "description": "Open official Solen downloads page"
+  },
+  "btnRecheckConnection": {
+    "message": "Check again",
+    "description": "Re-probe desktop host connection"
+  },
+  "btnRecheckRunning": {
+    "message": "Recheck connection",
+    "description": "Re-probe connection after launching Solen"
+  },
+  "statusNotRunningWithVer": {
+    "message": "Solen is not running (v$VER$)",
+    "placeholders": {
+      "ver": { "content": "$1" }
+    }
+  },
+  "statusWinPortableTitle": {
+    "message": "Windows Portable registration required",
+    "description": "Title when Windows portable build has not registered native messaging"
+  },
+  "statusWinPortableDetail": {
+    "message": "Portable builds do not modify the registry automatically (and must re-register if moved). Open solen.exe, go to Settings → Browser extension, and click Register again.",
+    "description": "Step-by-step instructions for Windows portable first-time registration"
+  },
+  "btnPortableRegisteredRecheck": {
+    "message": "Registered, check again",
+    "description": "Recheck connection after registering Windows portable build"
+  },
+  "btnSwitchToPortableGuide": {
+    "message": "Using Windows Portable? View first-time setup",
+    "description": "Switch onboarding card to Windows portable registration guide"
+  },
+  "btnSwitchBackToInstallGuide": {
+    "message": "Need an installer? Back to downloads",
+    "description": "Switch onboarding card back to standard installer guide"
+  },
+  "statusHostOutdatedTitle": {
+    "message": "Solen desktop update required",
+    "description": "Title when desktop host version is below minimum required"
+  },
+  "statusHostOutdatedDetail": {
+    "message": "Solen desktop $CURRENT$ is below the minimum required $REQUIRED$. Auto takeover is paused until updated.",
+    "placeholders": {
+      "current": { "content": "$1" },
+      "required": { "content": "$2" }
+    }
+  },
+  "statusExtOutdatedTitle": {
+    "message": "Browser extension update required",
+    "description": "Title when extension version is below desktop minimum required"
+  },
+  "statusExtOutdatedDetail": {
+    "message": "Extension $CURRENT$ is below the minimum $REQUIRED$ required by Solen. Auto takeover is paused until updated.",
+    "placeholders": {
+      "current": { "content": "$1" },
+      "required": { "content": "$2" }
+    }
+  },
+  "btnUpdateDesktopApp": {
+    "message": "Update Solen",
+    "description": "Open official downloads page to update Solen desktop"
+  },
+  "btnUpdateExtension": {
+    "message": "Update extension",
+    "description": "Open official browser extension update page"
   }
 }
