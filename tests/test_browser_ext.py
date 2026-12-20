@@ -614,6 +614,18 @@ assert.equal(extractRegistrableSite("s3.dualstack.us-east-1.amazonaws.com"), "")
 assert.equal(extractRegistrableSite("r2.dev"), "");
 assert.equal(extractRegistrableSite("lambda-url.us-east-1.on.aws"), "");
 assert.equal(extractRegistrableSite("us-east-1.elasticbeanstalk.com"), "");
+assert.equal(extractRegistrableSite("us-west-2.compute.amazonaws.com"), "");
+assert.equal(
+  extractRegistrableSite("ec2-54-1-2-3.us-west-2.compute.amazonaws.com"),
+  "ec2-54-1-2-3.us-west-2.compute.amazonaws.com",
+);
+assert.equal(
+  isSameSiteForCookies(
+    "https://ec2-54-1-2-3.us-west-2.compute.amazonaws.com/a",
+    "https://ec2-54-9-8-7.us-west-2.compute.amazonaws.com/b",
+  ),
+  false,
+);
 assert.equal(extractRegistrableSite("bucket-a.s3.amazonaws.com"), "bucket-a.s3.amazonaws.com");
 assert.equal(extractRegistrableSite("bucket-b.s3.us-east-1.amazonaws.com"), "bucket-b.s3.us-east-1.amazonaws.com");
 assert.equal(

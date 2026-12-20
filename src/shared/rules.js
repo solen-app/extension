@@ -117,16 +117,23 @@ export class DownloadRequests {
   byId = new Map();
 
   // 仅新请求可以消费一次临时放行，重定向沿用发起时的决定。
-  observe({ requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes, cookieStoreId }, now = Date.now(), identify) {
+  observe(
+    { requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes, cookieStoreId, initiator, originUrl },
+    now = Date.now(),
+    identify,
+  ) {
     if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return;
     const prior = this.byId.get(requestId);
     const hosts = prior?.hosts ?? new Set();
     hosts.add(extractHttpHost(url));
     const isHttps = String(url || "").trim().toLowerCase().startsWith("https:");
+    const rawInitiator = initiator || originUrl || "";
+    const webInitiator = extractHttpHost(rawInitiator) ? rawInitiator : "";
     this.byId.set(requestId, {
       hosts,
       requestId,
       origin: prior ? prior.origin : identify?.(),
+      initiator: prior ? prior.initiator : webInitiator,
       cookieStoreId: prior ? prior.cookieStoreId : cookieStoreId,
       initial: prior?.initial ?? url,
       sawHttps: Boolean(prior?.sawHttps) || isHttps,

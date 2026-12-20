@@ -21,8 +21,8 @@ const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   // 常见共享托管多租户公共后缀（PSL Private Section）
   "github.io", "gitlab.io", "pages.dev", "workers.dev", "r2.dev", "deno.dev",
   "vercel.app", "vercel.sh", "netlify.app", "web.app", "firebaseapp.com",
-  "appspot.com", "herokuapp.com", "cloudfront.net", "amazonaws.com",
-  "azurewebsites.net", "blogspot.com", "wordpress.com", "tumblr.com",
+  "appspot.com", "herokuapp.com", "cloudfront.net", "amazonaws.com", "amplifyapp.com",
+  "azurewebsites.net", "azurestaticapps.net", "blogspot.com", "wordpress.com", "tumblr.com",
   "fly.dev", "onrender.com", "railway.app", "surge.sh",
   "itch.io", "neocities.org", "glitch.me", "replit.dev",
   "b-cdn.net", "myshopify.com", "readthedocs.io", "huggingface.co", "hf.space",
@@ -67,6 +67,10 @@ function resolveCloudPublicSuffixLength(parts) {
         return awsBase + 2;
       }
       return awsBase + 1;
+    }
+    if (svc1 === "compute") {
+      const svc2 = len >= awsBase + 2 ? parts[len - awsBase - 2] : "";
+      return CLOUD_REGION_LABEL_RE.test(svc2) ? awsBase + 2 : awsBase + 1;
     }
     if (AWS_SERVICE_LABEL_RE.test(svc1)) {
       const svc2 = len >= awsBase + 2 ? parts[len - awsBase - 2] : "";
