@@ -234,6 +234,7 @@
   const overlayState = {
     initialized: false,
     enabled: false,
+    canSelectMasterQuality: false,
     drmDetected: false,
     drmSystem: null,
     media: [],
@@ -320,7 +321,7 @@
     overlayRootHost = document.createElement(OVERLAY_HOST_TAG);
     overlayRootHost.style.cssText =
       "position:fixed;inset:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:2147483646;";
-    overlayShadow = overlayRootHost.attachShadow({ mode: "open" });
+    overlayShadow = overlayRootHost.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
     style.textContent = `
@@ -665,11 +666,14 @@
       if (qDiff !== 0) return qDiff;
       return (b.sizeBytes || 0) - (a.sizeBytes || 0);
     });
-    const qualityOptions = buildQualityOptionsForCandidates(downloadable);
+    const qualityOptions = buildQualityOptionsForCandidates(
+      downloadable,
+      overlayState.canSelectMasterQuality,
+    );
     return { drm: false, drmSystem: null, downloadable, qualityOptions };
   }
 
-  function buildQualityOptionsForCandidates(downloadableItems) {
+  function buildQualityOptionsForCandidates(downloadableItems, allowMasterQualityHint = false) {
     const raw = [];
     const parsePx = (label, w, h) => {
       if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return Math.min(Number(w), Number(h));
@@ -682,9 +686,14 @@
       const format = item.format || "MEDIA";
       const filename = item.filename || "";
       const variants = Array.isArray(item.variants) ? item.variants : [];
-      if (variants.length >= 2) {
-        for (const v of variants) {
-          if (!v || !v.quality) continue;
+      const usableVariants = variants.filter(
+        (v) =>
+          v &&
+          v.quality &&
+          ((!v.hasDetachedAudio && typeof v.url === "string" && v.url) || allowMasterQualityHint),
+      );
+      if (usableVariants.length >= 2) {
+        for (const v of usableVariants) {
           const px = parsePx(v.quality, v.width, v.height);
           const subUrl = !v.hasDetachedAudio && typeof v.url === "string" && v.url ? v.url : null;
           raw.push({
@@ -744,34 +753,40 @@
     entry.bar.classList.toggle("active", Boolean(entry.menuOpen || entry.feedbackText));
   }
 
+  function refreshEntryHoverTimer(entry) {
+    if (entry.videoHovered || entry.barHovered) {
+      if (entry.hideTimer) {
+        clearTimeout(entry.hideTimer);
+        entry.hideTimer = null;
+      }
+      updateEntryVisibility(entry);
+      return;
+    }
+    if (!entry.hideTimer && (entry.bar.classList.contains("visible") || entry.menuOpen)) {
+      entry.hideTimer = window.setTimeout(() => {
+        entry.hideTimer = null;
+        if (entry.videoHovered || entry.barHovered) {
+          return;
+        }
+        if (entry.menuOpen) {
+          entry.menuOpen = false;
+          scheduleOverlaySync();
+        }
+        updateEntryVisibility(entry);
+      }, 200);
+    }
+  }
+
   function syncPointerHoverAt(clientX, clientY) {
+    if (clientX < 0 || clientY < 0) return;
     for (const [video, entry] of videoOverlays) {
       const rect = video.getBoundingClientRect();
-      const inside =
+      entry.videoHovered =
         clientX >= rect.left &&
         clientX <= rect.right &&
         clientY >= rect.top &&
         clientY <= rect.bottom;
-      if (inside) {
-        if (entry.hideTimer) {
-          clearTimeout(entry.hideTimer);
-          entry.hideTimer = null;
-        }
-        if (!entry.videoHovered) {
-          entry.videoHovered = true;
-          updateEntryVisibility(entry);
-        }
-      } else if (entry.videoHovered && !entry.hideTimer) {
-        entry.hideTimer = window.setTimeout(() => {
-          entry.hideTimer = null;
-          entry.videoHovered = false;
-          if (!entry.barHovered && entry.menuOpen) {
-            entry.menuOpen = false;
-            scheduleOverlaySync();
-          }
-          updateEntryVisibility(entry);
-        }, 200);
-      }
+      refreshEntryHoverTimer(entry);
     }
   }
 
@@ -839,6 +854,7 @@
         ? `${msg("overlayBtnDownload", undefined, "Download with Solen")} · ${currentOpt.quality}`
         : msg("overlayBtnDownload", undefined, "Download with Solen");
       dlBtn.addEventListener("click", async (ev) => {
+        if (!ev.isTrusted) return;
         ev.stopPropagation();
         ev.preventDefault();
         entry.menuOpen = false;
@@ -857,6 +873,7 @@
           ? `${msg("overlayBtnQualitySelect", [currentOpt.quality], currentOpt.quality)} ▾`
           : `${msg("overlayBtnStreams", [String(options.length)], `Streams (${options.length})`)} ▾`;
         dropdownBtn.addEventListener("click", (ev) => {
+          if (!ev.isTrusted) return;
           ev.stopPropagation();
           ev.preventDefault();
           entry.menuOpen = !entry.menuOpen;
@@ -890,6 +907,7 @@
           opt.appendChild(nameEl);
           opt.appendChild(metaEl);
           opt.addEventListener("click", async (ev) => {
+            if (!ev.isTrusted) return;
             ev.stopPropagation();
             ev.preventDefault();
             entry.selectedOptionKey = optItem.key;
@@ -912,6 +930,7 @@
             `Batch preview all (${candidates.downloadable.length})`,
           );
           batchBtn.addEventListener("click", async (ev) => {
+            if (!ev.isTrusted) return;
             ev.stopPropagation();
             ev.preventDefault();
             entry.menuOpen = false;
@@ -943,6 +962,7 @@
     disableBtn.dataset.role = "overlay-disable-site";
     disableBtn.textContent = msg("overlayBtnDisableSite", undefined, "Hide on this site");
     disableBtn.addEventListener("click", async (ev) => {
+      if (!ev.isTrusted) return;
       ev.stopPropagation();
       ev.preventDefault();
       overlayState.enabled = false;
@@ -963,7 +983,7 @@
     const optsSig = candidates.qualityOptions
       .map((o) => `${o.key}|${o.bandwidth || ""}|${o.sizeBytes || ""}|${o.durationSec || ""}|${o.format || ""}`)
       .join(";");
-    return `${candidates.drm ? "1" : "0"}|${candidates.drmSystem || ""}|${entry.menuOpen ? "1" : "0"}|${entry.selectedOptionKey}|${entry.feedbackText}|${entry.feedbackErr ? "1" : "0"}|${optsSig}`;
+    return `${overlayState.canSelectMasterQuality ? "1" : "0"}|${candidates.drm ? "1" : "0"}|${candidates.drmSystem || ""}|${entry.menuOpen ? "1" : "0"}|${entry.selectedOptionKey}|${entry.feedbackText}|${entry.feedbackErr ? "1" : "0"}|${optsSig}`;
   }
 
   function syncVideoOverlays() {
@@ -1008,21 +1028,23 @@
         };
         bar.addEventListener("mouseenter", () => {
           entry.barHovered = true;
-          if (entry.hideTimer) {
-            clearTimeout(entry.hideTimer);
-            entry.hideTimer = null;
-          }
-          updateEntryVisibility(entry);
+          refreshEntryHoverTimer(entry);
         });
         bar.addEventListener("mouseleave", () => {
           entry.barHovered = false;
-          syncPointerHoverAt(lastPointerX, lastPointerY);
-          updateEntryVisibility(entry);
+          if (lastPointerX >= 0 && lastPointerY >= 0) {
+            const rect = video.getBoundingClientRect();
+            entry.videoHovered =
+              lastPointerX >= rect.left &&
+              lastPointerX <= rect.right &&
+              lastPointerY >= rect.top &&
+              lastPointerY <= rect.bottom;
+          } else {
+            entry.videoHovered = false;
+          }
+          refreshEntryHoverTimer(entry);
         });
         videoOverlays.set(video, entry);
-        if (lastPointerX >= 0 && lastPointerY >= 0) {
-          syncPointerHoverAt(lastPointerX, lastPointerY);
-        }
       }
 
       entry.bar.style.top = `${pos.top}px`;
@@ -1034,6 +1056,10 @@
       } else {
         updateEntryVisibility(entry);
       }
+    }
+
+    if (lastPointerX >= 0 && lastPointerY >= 0 && videoOverlays.size > 0) {
+      syncPointerHoverAt(lastPointerX, lastPointerY);
     }
 
     for (const [video, entry] of Array.from(videoOverlays.entries())) {
@@ -1060,6 +1086,7 @@
     const res = await sendBg({ type: "overlay_get_state", pageUrl: location.href });
     if (res && res.ok) {
       overlayState.enabled = Boolean(res.enabled);
+      overlayState.canSelectMasterQuality = Boolean(res.canSelectMasterQuality);
       overlayState.drmDetected = Boolean(res.drmDetected);
       overlayState.drmSystem = res.drmSystem || null;
       overlayState.media = Array.isArray(res.media) ? res.media : [];
@@ -1109,6 +1136,18 @@
       return false;
     }
     if (message.type === "overlay_state_updated") {
+      if (window !== window.top) {
+        void sendBg({ type: "overlay_get_state", pageUrl: location.href }).then((res) => {
+          if (res && res.ok) {
+            overlayState.enabled = Boolean(res.enabled);
+            overlayState.canSelectMasterQuality = Boolean(res.canSelectMasterQuality);
+            if (!overlayState.enabled) destroyAllOverlays();
+            else scheduleOverlaySync();
+          }
+        });
+        sendResponse({ ok: true });
+        return false;
+      }
       overlayState.enabled = Boolean(message.enabled);
       if (!overlayState.enabled) {
         destroyAllOverlays();
@@ -1121,6 +1160,9 @@
     if (message.type === "overlay_media_updated") {
       overlayState.drmDetected = Boolean(message.drmDetected);
       overlayState.drmSystem = message.drmSystem || null;
+      if (typeof message.canSelectMasterQuality === "boolean") {
+        overlayState.canSelectMasterQuality = message.canSelectMasterQuality;
+      }
       overlayState.media = Array.isArray(message.media) ? message.media : [];
       scheduleOverlaySync();
       sendResponse({ ok: true });
@@ -1170,23 +1212,29 @@
       },
       { passive: true, capture: true },
     );
-    document.addEventListener(
-      "mouseleave",
-      () => {
-        lastPointerX = -1;
-        lastPointerY = -1;
-        for (const entry of videoOverlays.values()) {
-          if (entry.hideTimer) {
-            clearTimeout(entry.hideTimer);
-            entry.hideTimer = null;
-          }
-          entry.videoHovered = false;
-          entry.barHovered = false;
-          updateEntryVisibility(entry);
+    function resetPointerAndCloseMenus() {
+      lastPointerX = -1;
+      lastPointerY = -1;
+      let closedMenu = false;
+      for (const entry of videoOverlays.values()) {
+        if (entry.hideTimer) {
+          clearTimeout(entry.hideTimer);
+          entry.hideTimer = null;
         }
-      },
-      { passive: true },
-    );
+        entry.videoHovered = false;
+        entry.barHovered = false;
+        if (entry.menuOpen) {
+          entry.menuOpen = false;
+          closedMenu = true;
+        }
+        updateEntryVisibility(entry);
+      }
+      if (closedMenu) {
+        scheduleOverlaySync();
+      }
+    }
+    document.addEventListener("mouseleave", resetPointerAndCloseMenus, { passive: true });
+    window.addEventListener("blur", resetPointerAndCloseMenus, { passive: true });
     document.addEventListener("fullscreenchange", syncVideoOverlays, true);
     document.addEventListener("webkitfullscreenchange", syncVideoOverlays, true);
     document.addEventListener("mozfullscreenchange", syncVideoOverlays, true);

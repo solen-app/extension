@@ -50,6 +50,7 @@ import {
 import {
   canChooseVideo,
   classifyMediaResource,
+  collapseSubordinateMediaItems,
   formatDuration,
   formatDrmSystem,
   inspectDashManifest,
@@ -233,6 +234,17 @@ function isOverlayEnabledForTab(pageUrl, incognito) {
   );
 }
 
+function isOverlayEnabledForFrame(tabUrl, frameUrl, incognito) {
+  if (!isOverlayEnabledForTab(tabUrl, incognito)) {
+    return false;
+  }
+  const frameHost = extractHttpHost(frameUrl);
+  if (frameHost && frameHost !== extractHttpHost(tabUrl)) {
+    return isOverlayEnabledForTab(frameUrl, incognito);
+  }
+  return true;
+}
+
 async function setOverlaySiteEnabled(host, enabled, incognito) {
   await ensureOverlayPrefsLoaded();
   const next = applyOverlaySiteToggle({
@@ -272,13 +284,16 @@ async function broadcastOverlayStateToHost(targetHost, enabled, incognito) {
     }
     for (const tab of tabs) {
       if (!tab || typeof tab.id !== "number") continue;
-      if (Boolean(tab.incognito) !== incognito && incognito) continue;
-      if (extractHttpHost(tab.url || "") !== targetHost) continue;
+      if (Boolean(tab.incognito) !== Boolean(incognito)) continue;
+      const tabHost = extractHttpHost(tab.url || "");
       const tabEnabled = isOverlayEnabledForTab(tab.url || "", Boolean(tab.incognito));
-      void sendTabMessage(tab.id, {
-        type: "overlay_state_updated",
-        enabled: incognito ? enabled : tabEnabled,
-      });
+      if (tabHost === targetHost) {
+        void sendTabMessage(tab.id, {
+          type: "overlay_state_updated",
+          enabled: incognito ? enabled : tabEnabled,
+          targetHost,
+        });
+      }
     }
   } catch {
     // 忽略广播错误
@@ -791,7 +806,8 @@ function sanitizeMediaItemForUi(item) {
 
 function frameMedia(bucket, frameId, { forUi = false } = {}) {
   if (!bucket) return [];
-  const items = [...bucket.items.values()].filter((item) => item.frameId === frameId);
+  const rawItems = [...bucket.items.values()].filter((item) => item.frameId === frameId);
+  const items = forUi ? collapseSubordinateMediaItems(rawItems) : rawItems;
   return forUi ? items.map(sanitizeMediaItemForUi) : items;
 }
 
@@ -837,6 +853,7 @@ function scheduleOverlayMediaPush(tabId) {
         type: "overlay_media_updated",
         drmDetected: Boolean(bucket.drmDetected),
         drmSystem: bucket.drmSystem || null,
+        canSelectMasterQuality: Boolean(hostCapabilities.preferredQuality),
         media: frameId === null ? [] : frameMedia(bucket, frameId, { forUi: true }),
       }, frameId === null ? undefined : { frameId }).catch(() => {
         console.debug("Solen overlay frame unavailable", tabId, frameId);
@@ -881,6 +898,11 @@ function recordMediaItem(tabId, rawItem) {
     : Array.isArray(rawItem.variants) && rawItem.variants.length > 0
       ? rawItem.variants
       : (existing?.variants ?? []);
+  const childUrls = drm
+    ? []
+    : Array.isArray(rawItem.childUrls) && rawItem.childUrls.length > 0
+      ? rawItem.childUrls
+      : (existing?.childUrls ?? []);
   const hasDetachedAudio = Boolean(rawItem.hasDetachedAudio ?? existing?.hasDetachedAudio ?? false);
   const merged = {
     url: existing?.nonGet === false && rawItem.nonGet !== false ? existing.url : rawItem.url,
@@ -902,6 +924,7 @@ function recordMediaItem(tabId, rawItem) {
     drm,
     drmSystem,
     variants,
+    childUrls,
     hasDetachedAudio,
     manifestText,
     manifestCapturedAt,
@@ -1608,6 +1631,7 @@ async function inspectManifestForTab(tabId, url, format, incognito, cookieStoreI
       drm: parsed.drm,
       drmSystem: parsed.drmSystem,
       variants: parsed.variants,
+      childUrls: parsed.childUrls || [],
       hasDetachedAudio: parsed.hasDetachedAudio,
       manifestText: canCacheManifest ? text : null,
       manifestCapturedAt: canCacheManifest ? Date.now() : null,
@@ -1914,6 +1938,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         drm: true,
         drmSystem: item.drmSystem || bucket.drmSystem,
         variants: [],
+        childUrls: [],
         manifestText: null,
         manifestCapturedAt: null,
         status: "drm",
@@ -1929,10 +1954,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void (async () => {
       await ensureOverlayPrefsLoaded();
       const tabId = sender.tab.id;
-      const pageUrl = sender.tab.url || msg.pageUrl || "";
+      const pageUrl = sender.tab.url || "";
+      const frameUrl = sender.url || msg.pageUrl || "";
       const incognito = Boolean(sender.tab.incognito);
-      const host = extractHttpHost(pageUrl);
-      const enabled = isOverlayEnabledForTab(pageUrl, incognito);
+      const host = extractHttpHost(pageUrl || frameUrl);
+      const enabled = isOverlayEnabledForFrame(pageUrl || frameUrl, frameUrl, incognito);
       const bucket = tabMedia.get(tabId);
       sendResponse({
         ok: true,
@@ -1940,6 +1966,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         host,
         incognito,
         appRunning,
+        canSelectMasterQuality: Boolean(hostCapabilities.preferredQuality),
         drmDetected: Boolean(bucket?.drmDetected),
         drmSystem: bucket?.drmSystem || null,
         media: frameMedia(bucket, sender.frameId, { forUi: true }),
@@ -2210,7 +2237,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tab = await getActiveTabSafe();
       const tabId = tab?.id ?? -1;
       const bucket = tabMedia.get(tabId);
-      const items = bucket ? Array.from(bucket.items.values()).map(sanitizeMediaItemForUi) : [];
+      const items = bucket
+        ? collapseSubordinateMediaItems(Array.from(bucket.items.values())).map(sanitizeMediaItemForUi)
+        : [];
       const tabUrl = tab?.url || "";
       const incognito = Boolean(tab?.incognito);
       const siteHost = extractHttpHost(tabUrl);

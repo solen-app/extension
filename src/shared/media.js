@@ -138,13 +138,25 @@ export function inspectHlsManifest(text, baseUrl = "") {
       drmSystem = "SAMPLE-AES";
     }
   }
-  const hasDetachedAudio = /#EXT-X-MEDIA:[^\n]*\bTYPE\s*=\s*AUDIO\b[^\n]*\bURI\s*=\s*"[^"]+"/i.test(
-    source,
-  );
+  const lines = source.split(/\r?\n/);
+  let hasDetachedAudio = false;
+  const childUrlSet = new Set();
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line.toUpperCase().startsWith("#EXT-X-MEDIA:")) continue;
+    const attrs = line.slice("#EXT-X-MEDIA:".length);
+    const uriMatch = attrs.match(/\bURI\s*=\s*"([^"]+)"/i);
+    if (uriMatch) {
+      const mediaUrl = resolveSafeVariantUrl(uriMatch[1], baseUrl);
+      if (mediaUrl) childUrlSet.add(mediaUrl);
+      if (/\bTYPE\s*=\s*AUDIO\b/i.test(attrs)) {
+        hasDetachedAudio = true;
+      }
+    }
+  }
   let bestShortSide = 0;
   let bestWidth = null;
   let bestHeight = null;
-  const lines = source.split(/\r?\n/);
   const rawVariants = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -159,6 +171,10 @@ export function inspectHlsManifest(text, baseUrl = "") {
       uriLine = candidate;
       i = j;
       break;
+    }
+    const resolvedStreamUrl = resolveSafeVariantUrl(uriLine, baseUrl);
+    if (resolvedStreamUrl) {
+      childUrlSet.add(resolvedStreamUrl);
     }
     const resMatch = attrs.match(/\bRESOLUTION\s*=\s*(\d+)x(\d+)/i);
     const bwMatch =
@@ -185,7 +201,7 @@ export function inspectHlsManifest(text, baseUrl = "") {
     const codecs = codecsMatch ? codecsMatch[1] : null;
     const quality = shortSide > 0 ? `${shortSide}p` : null;
     if (quality && !drm) {
-      const resolvedUrl = hasDetachedAudio ? null : resolveSafeVariantUrl(uriLine, baseUrl);
+      const resolvedUrl = hasDetachedAudio ? null : resolvedStreamUrl;
       rawVariants.push({
         quality,
         width: w,
@@ -230,7 +246,68 @@ export function inspectHlsManifest(text, baseUrl = "") {
     durationSec: hasInf ? Math.round(durationSec) : null,
     hasDetachedAudio,
     variants,
+    childUrls: drm ? [] : Array.from(childUrlSet),
   };
+}
+
+function normalizeHlsComparisonUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = "";
+    if (parsed.search) {
+      parsed.search = parsed.search
+        .slice(1)
+        .split("&")
+        .filter((part) => Boolean(part) && !/^_HLS_(msn|part|skip)(=|$)/.test(part))
+        .join("&");
+    }
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 折叠同一框架内已被 HLS 主播放列表（Master Playlist）管辖的子媒体播放列表与外挂音轨/字幕子清单，
+ * 防止播放器随后请求的纯视频无声子流或纯音轨子流重复出现在悬浮条下拉菜单与弹窗列表中。
+ *
+ * @param {Array<Record<string, any>>} items
+ * @returns {Array<Record<string, any>>}
+ */
+export function collapseSubordinateMediaItems(items) {
+  if (!Array.isArray(items) || items.length <= 1) {
+    return Array.isArray(items) ? items : [];
+  }
+  /** @type {Map<number | null, Set<string>>} */
+  const childrenByFrame = new Map();
+  for (const item of items) {
+    if (!item || item.drm || item.status !== "supported" || !Array.isArray(item.childUrls) || item.childUrls.length === 0) {
+      continue;
+    }
+    const frameKey = item.frameId ?? null;
+    const masterNorm = normalizeHlsComparisonUrl(item.url);
+    let set = childrenByFrame.get(frameKey);
+    if (!set) {
+      set = new Set();
+      childrenByFrame.set(frameKey, set);
+    }
+    for (const child of item.childUrls) {
+      const norm = normalizeHlsComparisonUrl(child);
+      if (norm && norm !== masterNorm) {
+        set.add(norm);
+      }
+    }
+  }
+  if (childrenByFrame.size === 0) {
+    return items;
+  }
+  return items.filter((item) => {
+    if (!item || !item.url) return false;
+    const set = childrenByFrame.get(item.frameId ?? null);
+    if (!set) return true;
+    const norm = normalizeHlsComparisonUrl(item.url);
+    return !norm || !set.has(norm);
+  });
 }
 
 /**

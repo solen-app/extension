@@ -75,6 +75,7 @@ import {{
 }} from "{rules_url}";
 import {{
   classifyMediaResource,
+  collapseSubordinateMediaItems,
   inspectHlsManifest,
   inspectDashManifest,
   resolveSupportStatus,
@@ -603,7 +604,7 @@ assert.deepEqual(
 
 const detachedAudioHls = inspectHlsManifest(
   `#EXTM3U
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="audio/en.m3u8"
+#EXT-X-MEDIA:GROUP-ID="aud",NAME="English",URI="audio/en.m3u8",TYPE=AUDIO
 #EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1920x1080,AUDIO="aud"
 1080p/video.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO="aud"
@@ -612,17 +613,52 @@ const detachedAudioHls = inspectHlsManifest(
 );
 assert.equal(detachedAudioHls.hasDetachedAudio, true);
 assert.equal(detachedAudioHls.variants[0].url, null);
-const detachedOpts = buildOverlayQualityOptions([
+// 播放器随后拉取的无声纯视频子流与纯音频子流均被主清单 childUrls 折叠去重
+const collapsedItems = collapseSubordinateMediaItems([
   {{
     url: "https://vod.example.com/movie/master.m3u8",
+    frameId: 0,
     format: "HLS",
     filename: "master.m3u8",
     status: "supported",
     downloadable: true,
     drm: false,
     variants: detachedAudioHls.variants,
+    childUrls: detachedAudioHls.childUrls,
+  }},
+  {{
+    url: "https://vod.example.com/movie/1080p/video.m3u8",
+    frameId: 0,
+    format: "HLS",
+    filename: "video.m3u8",
+    status: "supported",
+    downloadable: true,
+    drm: false,
+  }},
+  {{
+    url: "https://vod.example.com/movie/audio/en.m3u8",
+    frameId: 0,
+    format: "HLS",
+    filename: "en.m3u8",
+    status: "supported",
+    downloadable: true,
+    drm: false,
   }},
 ]);
+assert.equal(collapsedItems.length, 1);
+assert.equal(collapsedItems[0].url, "https://vod.example.com/movie/master.m3u8");
+
+// 旧宿主不支持 preferred_quality 时，分离音轨 HLS 不展开虚假直选，折叠为单条主清单
+const legacyDetachedOpts = buildOverlayQualityOptions(collapsedItems, {{
+  allowMasterQualityHint: false,
+}});
+assert.equal(legacyDetachedOpts.length, 1);
+assert.equal(legacyDetachedOpts[0].url, "https://vod.example.com/movie/master.m3u8");
+
+// 新宿主支持 preferred_quality 时，正常展开多档画质选项并提交主清单 + preferredQuality
+const detachedOpts = buildOverlayQualityOptions(collapsedItems, {{
+  allowMasterQualityHint: true,
+}});
 assert.equal(detachedOpts.length, 2);
 assert.equal(detachedOpts[0].url, "https://vod.example.com/movie/master.m3u8");
 assert.equal(detachedOpts[0].preferredQuality, "1080p");
@@ -670,6 +706,24 @@ assert.equal(
 assert.equal(
   isOverlayDisabledForHost("secret.private.test", incognitoOff.persistedDisabledHosts, {{}}),
   false,
+);
+
+// 普通窗口切换同一域名绝不清除无痕会话的 sessionOverrides
+const normalToggleKeepIncog = applyOverlaySiteToggle({{
+  host: "secret.private.test",
+  enabled: true,
+  incognito: false,
+  persistedDisabledHosts: ["secret.private.test"],
+  sessionOverrides: incognitoOff.sessionOverrides,
+}});
+assert.equal(normalToggleKeepIncog.sessionOverrides["secret.private.test"], true);
+assert.equal(
+  isOverlayDisabledForHost(
+    "secret.private.test",
+    normalToggleKeepIncog.persistedDisabledHosts,
+    normalToggleKeepIncog.sessionOverrides,
+  ),
+  true,
 );
 
 // 普通窗口关闭与重新开启站点：正常写入持久化列表

@@ -1,6 +1,7 @@
 // 视频悬浮按钮的可见性过滤、办公/会议站默认静默名单、站点开关策略（无痕零持久化）与清晰度直选匹配纯函数。
 
 import { VIDEO_OVERLAY_MIN_HEIGHT, VIDEO_OVERLAY_MIN_WIDTH } from "./constants.js";
+import { collapseSubordinateMediaItems } from "./media.js";
 import { normalizeHost } from "./rules.js";
 
 /**
@@ -331,7 +332,7 @@ export function applyOverlaySiteToggle({
       disabled: !enabled,
     };
   }
-  delete nextSession[normalized];
+  // 普通窗口操作绝不触碰或清除无痕会话的 sessionOverrides，严格保持会话隔离
   const filteredDisabled = nextDisabled.filter((h) => h !== normalized);
   const filteredEnabled = nextEnabled.filter((h) => h !== normalized);
   const isSilentByDefault = isDefaultSilentOverlayHost(normalized);
@@ -390,36 +391,27 @@ export function formatBitrate(bps) {
  * - 含分离音轨的 HLS 或 DASH 变体指向主清单 `masterUrl`，并携带 `preferredQuality` / `preferredHeight`。
  *
  * @param {Array<Record<string, any>>} downloadableItems
- * @returns {Array<{
- *   id: string,
- *   quality: string | null,
- *   score: number,
- *   format: string,
- *   bandwidth: number | null,
- *   sizeBytes: number | null,
- *   durationSec: number | null,
- *   filename: string,
- *   url: string,
- *   masterUrl: string | null,
- *   preferredQuality: string | null,
- *   preferredHeight: number | null,
- * }>}
+ * @param {{ allowMasterQualityHint?: boolean }} [options]
  */
-export function buildOverlayQualityOptions(downloadableItems) {
+export function buildOverlayQualityOptions(downloadableItems, options = {}) {
   if (!Array.isArray(downloadableItems) || downloadableItems.length === 0) {
     return [];
   }
+  const allowMasterQualityHint = Boolean(options.allowMasterQualityHint);
+  const collapsed = collapseSubordinateMediaItems(downloadableItems);
   const rawOptions = [];
-  for (const item of downloadableItems) {
+  for (const item of collapsed) {
     if (!item || !item.url || item.drm || item.downloadable === false) {
       continue;
     }
     const format = item.format || "MEDIA";
     const filename = item.filename || "";
     const variants = Array.isArray(item.variants) ? item.variants : [];
-    if (variants.length >= 2) {
-      for (const v of variants) {
-        if (!v || !v.quality) continue;
+    const usableVariants = variants.filter(
+      (v) => v && v.quality && ((!v.hasDetachedAudio && typeof v.url === "string" && v.url) || allowMasterQualityHint),
+    );
+    if (usableVariants.length >= 2) {
+      for (const v of usableVariants) {
         const score = parseQualityPixels(v.quality, v.width, v.height);
         const directSubUrl = !v.hasDetachedAudio && typeof v.url === "string" && v.url ? v.url : null;
         rawOptions.push({
@@ -505,17 +497,19 @@ export function selectOverlayMediaForVideo(videoSources, tabMediaItems, drmInfo 
   const srcSet = new Set(
     (Array.isArray(videoSources) ? videoSources : []).filter((u) => typeof u === "string" && /^https?:\/\//i.test(u)),
   );
-  const downloadable = items
-    .filter((i) => i && i.status === "supported" && !i.drm && i.downloadable !== false)
-    .sort((a, b) => {
-      const aMatch = srcSet.has(a.url) ? 1 : 0;
-      const bMatch = srcSet.has(b.url) ? 1 : 0;
-      if (aMatch !== bMatch) return bMatch - aMatch;
-      const qDiff = qualityScore(b) - qualityScore(a);
-      if (qDiff !== 0) return qDiff;
-      return (b.sizeBytes || 0) - (a.sizeBytes || 0);
-    });
-  const qualityOptions = buildOverlayQualityOptions(downloadable);
+  const downloadable = collapseSubordinateMediaItems(
+    items.filter((i) => i && i.status === "supported" && !i.drm && i.downloadable !== false),
+  ).sort((a, b) => {
+    const aMatch = srcSet.has(a.url) ? 1 : 0;
+    const bMatch = srcSet.has(b.url) ? 1 : 0;
+    if (aMatch !== bMatch) return bMatch - aMatch;
+    const qDiff = qualityScore(b) - qualityScore(a);
+    if (qDiff !== 0) return qDiff;
+    return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+  });
+  const qualityOptions = buildOverlayQualityOptions(downloadable, {
+    allowMasterQualityHint: Boolean(drmInfo.allowMasterQualityHint),
+  });
   return {
     drm: false,
     drmSystem: null,
