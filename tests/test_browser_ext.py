@@ -231,6 +231,31 @@ for (const bypass of [true, false]) {{
   assert.equal(shouldAutoTakeover({{ ...download, rules: baseRules, hosts: matched.hosts }}).reason, "site-excluded");
 }}
 
+// 沙盒不透明源（"null" / "moz-nullprincipal:..."）在 DownloadRequests 中必须保留为 "null" 而非回退空串
+const opaqueReqs = new DownloadRequests();
+opaqueReqs.observe({{
+  requestId: "op1",
+  method: "GET",
+  url: "http://victim.example.com/a.zip",
+  tabId: 8,
+  type: "main_frame",
+  initiator: "null",
+}});
+opaqueReqs.observe({{
+  requestId: "op1",
+  method: "GET",
+  url: "http://victim.example.com/a.zip",
+  tabId: 8,
+  type: "main_frame",
+  statusCode: 200,
+}});
+const opaqueMatched = opaqueReqs.match({{
+  id: 88,
+  url: "http://victim.example.com/a.zip",
+  finalUrl: "http://victim.example.com/a.zip",
+}});
+assert.equal(opaqueMatched.initiator, "null");
+
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store
 assert.equal(isPrivateCookieStore("firefox-private"), true);
 assert.equal(isPrivateCookieStore("1"), true);

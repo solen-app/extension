@@ -127,8 +127,14 @@ export class DownloadRequests {
     const hosts = prior?.hosts ?? new Set();
     hosts.add(extractHttpHost(url));
     const isHttps = String(url || "").trim().toLowerCase().startsWith("https:");
-    const rawInitiator = initiator || originUrl || "";
-    const webInitiator = extractHttpHost(rawInitiator) ? rawInitiator : "";
+    const rawInitiator = String(initiator || originUrl || "").trim();
+    const isOpaqueWebOrigin =
+      rawInitiator === "null" || /^(?:moz-nullprincipal|data|blob):/i.test(rawInitiator);
+    const webInitiator = extractHttpHost(rawInitiator)
+      ? rawInitiator
+      : isOpaqueWebOrigin
+        ? "null"
+        : "";
     this.byId.set(requestId, {
       hosts,
       requestId,

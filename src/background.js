@@ -1404,8 +1404,8 @@ async function evaluateAndTakeoverDownload(item) {
     if (!verdict.takeover) return;
 
     // 下载通知可能先于同址 POST。握手、读取 Cookie 和暂停期间到达的新请求会使原匹配失效。
-    const webInitiators = [request.initiator, sourceOrigin, ctx.pageUrl].filter((u) =>
-      Boolean(extractHttpHost(u)),
+    const webInitiators = [request.initiator, sourceOrigin, ctx.pageUrl].filter(
+      (u) => u === "null" || Boolean(extractHttpHost(u)),
     );
     const takeoverSources =
       webInitiators.length > 0 ? webInitiators : [request.initial].filter(Boolean);
