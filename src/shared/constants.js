@@ -1,8 +1,18 @@
 // Solen 浏览器扩展共享常量（与主程序 crates/app/src/browser.rs 保持一致）。
 
 export const NATIVE_HOST_NAME = "org.solenapp.solen";
-export const EXTENSION_VERSION = "0.7.5";
+export const EXTENSION_VERSION = "0.8.0";
 export const MIN_EXTENSION_VERSION = "0.7.1";
+export const NATIVE_PROTOCOL_VERSION = 2;
+
+export const CAPABILITY_CHOOSE_VIDEO = "choose_video";
+export const CAPABILITY_SITE_COOKIES = "site_cookies";
+export const CAPABILITY_STREAM_MANIFEST = "stream_manifest";
+export const EXTENSION_CAPABILITIES = Object.freeze([
+  CAPABILITY_CHOOSE_VIDEO,
+  CAPABILITY_SITE_COOKIES,
+  CAPABILITY_STREAM_MANIFEST,
+]);
 
 export const CONTEXT_MENU_DOWNLOAD_ID = "solen-download-single";
 export const CONTEXT_MENU_DOWNLOAD_ALL_ID = "solen-download-all-links";
@@ -12,6 +22,14 @@ export const MAX_BATCH_ITEMS = 2000;
 
 // 普通窗口持久化「已关闭视频悬浮按钮的站点」键名（无痕/私密窗口严禁写入 storage.local）
 export const STORAGE_KEY_OVERLAY_DISABLED_HOSTS = "solenOverlayDisabledHosts";
+
+// 普通窗口持久化「已授权向桌面端提供登录态 Cookie 的站点」键名（无痕/私密窗口严禁读写）
+export const STORAGE_KEY_COOKIE_AUTHORIZED_SITES = "solenAuthorizedCookieSites";
+
+// 单条内联流清单最大缓存与透传体积（256 KiB）及单标签页总缓存上限（512 KiB）
+export const MAX_INLINE_MANIFEST_BYTES = 256 * 1024;
+export const MAX_TAB_MANIFEST_CACHE_BYTES = 512 * 1024;
+export const MAX_PENDING_COOKIE_REQUESTS = 16;
 
 // 视频悬浮按钮最小逻辑尺寸阈值（像素），过滤小图标与装饰性动画视频
 export const VIDEO_OVERLAY_MIN_WIDTH = 200;

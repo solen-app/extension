@@ -7,7 +7,7 @@ import { normalizeHost } from "./rules.js";
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   // 主流多段 ccTLD
   "co.uk", "org.uk", "gov.uk", "ac.uk", "net.uk", "me.uk",
-  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
   "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
   "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk",
   "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp",
@@ -25,7 +25,17 @@ const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   "azurewebsites.net", "blogspot.com", "wordpress.com", "tumblr.com",
   "fly.dev", "onrender.com", "railway.app", "surge.sh",
   "itch.io", "neocities.org", "glitch.me", "replit.dev",
+  "b-cdn.net", "myshopify.com", "readthedocs.io", "huggingface.co",
 ]);
+
+const THREE_PART_PUBLIC_SUFFIXES = new Set([
+  "s3.amazonaws.com",
+  "elb.amazonaws.com",
+  "execute-api.amazonaws.com",
+  "cloudfront.amazonaws.com",
+]);
+
+const AWS_REGIONAL_PUBLIC_SUFFIX_RE = /^(?:s3|s3-website|execute-api|elb)\.[a-z0-9-]+\.amazonaws\.com$/;
 
 // Native Messaging 单帧安全上限（规范 1 MiB，预留本机 IPC 鉴权信封与 JSON 外层开销）
 export const MAX_BATCH_FRAME_BYTES = 960 * 1024;
@@ -33,8 +43,36 @@ export const MAX_BATCH_FRAME_BYTES = 960 * 1024;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
 /**
- * 提取主机名对应的可注册站点（近似 eTLD+1），用于严格同站点 Cookie 隔离判定。
- * IPv4 / IPv6 / localhost / 单段主机名原样返回（要求主机完全一致）。
+ * 判断主机名本身是否为公共后缀或不可跨子域共享的单段 TLD（不含 localhost 与 IP）。
+ *
+ * @param {string} rawHost
+ * @returns {boolean}
+ */
+export function isPublicSuffixHost(rawHost) {
+  const host = normalizeHost(rawHost);
+  if (!host || host === "localhost" || host.includes(":") || IPV4_RE.test(host)) {
+    return false;
+  }
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 1) {
+    return true;
+  }
+  if (parts.length === 2 && MULTI_PART_PUBLIC_SUFFIXES.has(host)) {
+    return true;
+  }
+  if (parts.length === 3 && THREE_PART_PUBLIC_SUFFIXES.has(host)) {
+    return true;
+  }
+  if (parts.length === 4 && AWS_REGIONAL_PUBLIC_SUFFIX_RE.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 提取主机名对应的可注册站点（近似 eTLD+1），用于严格同站点 Cookie 隔离与站点授权判定。
+ * - IPv4 / IPv6 / localhost 原样返回（调用方须要求主机精确一致）；
+ * - 公共后缀自身（如 `co.uk`、`github.io`、`s3.amazonaws.com`）或单段 TLD 返回空字符串 `""`。
  *
  * @param {string} rawHost
  * @returns {string}
@@ -47,9 +85,24 @@ export function extractRegistrableSite(rawHost) {
   if (host === "localhost" || host.includes(":") || IPV4_RE.test(host)) {
     return host;
   }
+  if (isPublicSuffixHost(host)) {
+    return "";
+  }
   const parts = host.split(".").filter(Boolean);
-  if (parts.length <= 2) {
+  if (parts.length === 2) {
     return host;
+  }
+  if (parts.length >= 5) {
+    const tail4 = parts.slice(-4).join(".");
+    if (AWS_REGIONAL_PUBLIC_SUFFIX_RE.test(tail4)) {
+      return `${parts[parts.length - 5]}.${tail4}`;
+    }
+  }
+  if (parts.length >= 4) {
+    const tail3 = `${parts[parts.length - 3]}.${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+    if (THREE_PART_PUBLIC_SUFFIXES.has(tail3)) {
+      return `${parts[parts.length - 4]}.${tail3}`;
+    }
   }
   const tail2 = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
   if (MULTI_PART_PUBLIC_SUFFIXES.has(tail2) && parts.length >= 3) {

@@ -16,7 +16,7 @@ def test_verify_extension_matches_contract_and_locales() -> None:
     core_env = os.environ.get("SOLEN_CORE_DIR")
     core_dir = Path(core_env) if core_env else None
     info = browser_ext.verify_extension(solen_core=core_dir)
-    assert info["version"] == "0.7.5"
+    assert info["version"] == "0.8.0"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
     assert info["native_host"] == "org.solenapp.solen"
@@ -38,6 +38,7 @@ def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_pa
             assert "background.js" in names
             assert "content.js" in names
             assert "shared/batch.js" in names
+            assert "shared/cookies.js" in names
             assert "shared/overlay.js" in names
             assert "popup/popup.html" in names
             assert "_locales/zh_CN/messages.json" in names
@@ -61,6 +62,7 @@ def test_js_rules_and_media_drm_logic() -> None:
     rules_url = (ext_src / "shared" / "rules.js").as_uri()
     media_url = (ext_src / "shared" / "media.js").as_uri()
     batch_url = (ext_src / "shared" / "batch.js").as_uri()
+    cookies_url = (ext_src / "shared" / "cookies.js").as_uri()
     overlay_url = (ext_src / "shared" / "overlay.js").as_uri()
     script = f"""
 import assert from "node:assert/strict";
@@ -99,6 +101,19 @@ import {{
   applyOverlaySiteToggle,
   selectOverlayMediaForVideo,
 }} from "{overlay_url}";
+import {{
+  negotiateHostCapabilities,
+  parseCookieAuthTarget,
+  normalizeAuthorizedCookieSites,
+  checkUrlCookieAuthorization,
+  applyCookieSiteAuthorization,
+  isNormalDefaultCookieStore,
+  selectNormalCookieStoreIds,
+  cookiePathMatches,
+  filterMinimalCookiesForUrl,
+  buildStreamManifestAttachment,
+  attachManifestWithinBudget,
+}} from "{cookies_url}";
 
 // 1. 自动接管规则：幂等 GET 接管、POST 放行、Option/Alt 放行、最小大小、扩展名、排除站点、未运行不接管
 const baseRules = {{
@@ -560,6 +575,233 @@ const normalMatch = selectOverlayMediaForVideo(
 );
 assert.equal(normalMatch.drm, false);
 assert.equal(normalMatch.bestItem.url, "https://cdn.example.test/v2.mp4");
+
+// 6. 双向能力协商：旧宿主 (<= 0.7.5) 平滑降级，新宿主 (>= 0.7.6) 按声明开启能力
+const legacyCaps = negotiateHostCapabilities({{
+  ok: true,
+  connected: true,
+  appRunning: true,
+  hostVersion: "0.7.5",
+  minExtensionVersion: "0.7.1",
+  chooseVideo: true,
+}});
+assert.equal(legacyCaps.protocolVersion, 1);
+assert.equal(legacyCaps.chooseVideo, true);
+assert.equal(legacyCaps.siteCookies, false);
+assert.equal(legacyCaps.streamManifest, false);
+
+const modernCaps = negotiateHostCapabilities({{
+  ok: true,
+  connected: true,
+  appRunning: true,
+  hostVersion: "0.7.6",
+  protocolVersion: 2,
+  capabilities: ["choose_video", "site_cookies", "stream_manifest"],
+}});
+assert.equal(modernCaps.protocolVersion, 2);
+assert.equal(modernCaps.chooseVideo, true);
+assert.equal(modernCaps.siteCookies, true);
+assert.equal(modernCaps.streamManifest, true);
+
+// 7. 站点 Cookie 授权边界：eTLD+1 隔离、拒绝纯公共后缀、严防 HTTPS->HTTP 降级与无痕零落盘
+assert.equal(extractRegistrableSite("co.uk"), "");
+assert.equal(extractRegistrableSite("github.io"), "");
+assert.equal(extractRegistrableSite("s3.amazonaws.com"), "");
+assert.equal(extractRegistrableSite("s3.us-east-1.amazonaws.com"), "");
+assert.equal(extractRegistrableSite("bucket-a.s3.amazonaws.com"), "bucket-a.s3.amazonaws.com");
+assert.equal(extractRegistrableSite("bucket-b.s3.us-east-1.amazonaws.com"), "bucket-b.s3.us-east-1.amazonaws.com");
+assert.equal(
+  isSameSiteForCookies("https://bucket-a.s3.amazonaws.com/list", "https://bucket-b.s3.amazonaws.com/a.zip"),
+  false,
+);
+
+const biliTarget = parseCookieAuthTarget("https://www.bilibili.com/video/BV1xx");
+assert.equal(biliTarget.authKey, "bilibili.com");
+assert.equal(biliTarget.httpsRegistrable, true);
+
+// 公共后缀自身（如 https://github.io/）不允许生成跨租户注册域授权键，仅绑定精确 origin
+const pslTarget = parseCookieAuthTarget("https://github.io/about");
+assert.equal(pslTarget.httpsRegistrable, false);
+assert.equal(pslTarget.authKey, "https://github.io");
+assert.equal(checkUrlCookieAuthorization("https://alice.github.io/repo", ["https://github.io"]).authorized, false);
+
+// 明文 HTTP 严禁宽泛 eTLD+1 授权，且 HTTPS 注册域授权绝不向 http:// 明文请求降级放行
+const httpTarget = parseCookieAuthTarget("http://intranet.example.com:8080/files");
+assert.equal(httpTarget.httpsRegistrable, false);
+assert.equal(httpTarget.authKey, "http://intranet.example.com:8080");
+
+assert.equal(
+  checkUrlCookieAuthorization("https://api.bilibili.com/x/playurl", ["bilibili.com"]).authorized,
+  true,
+);
+assert.equal(
+  checkUrlCookieAuthorization("http://api.bilibili.com/x/playurl", ["bilibili.com"]).authorized,
+  false,
+);
+assert.equal(
+  checkUrlCookieAuthorization("http://intranet.example.com:8080/dl", ["http://intranet.example.com:8080"]).authorized,
+  true,
+);
+assert.equal(
+  checkUrlCookieAuthorization("http://intranet.example.com:9090/dl", ["http://intranet.example.com:8080"]).authorized,
+  false,
+);
+assert.equal(
+  checkUrlCookieAuthorization(
+    "http://intranet.example.com:8080/dl",
+    ["http://intranet.example.com:8080"],
+    {{ sourceUrl: "https://intranet.example.com/portal" }},
+  ).authorized,
+  false,
+);
+
+// 无痕上下文严禁修改持久化站点授权列表，且非法公共后缀输入被规范化剔除
+assert.deepEqual(
+  normalizeAuthorizedCookieSites(["Bilibili.com", "co.uk", "github.io", "s3.amazonaws.com", "https://user:pw@a.com"]),
+  ["bilibili.com"],
+);
+const incogAuth = applyCookieSiteAuthorization({{
+  authKey: "bilibili.com",
+  authorized: true,
+  incognito: true,
+  persistedSites: [],
+}});
+assert.equal(incogAuth.shouldPersist, false);
+assert.deepEqual(incogAuth.persistedSites, []);
+
+const grantAuth = applyCookieSiteAuthorization({{
+  authKey: "bilibili.com",
+  authorized: true,
+  incognito: false,
+  persistedSites: [],
+}});
+assert.equal(grantAuth.shouldPersist, true);
+assert.deepEqual(grantAuth.persistedSites, ["bilibili.com"]);
+
+const revokeAuth = applyCookieSiteAuthorization({{
+  authKey: "bilibili.com",
+  authorized: false,
+  incognito: false,
+  persistedSites: grantAuth.persistedSites,
+}});
+assert.equal(revokeAuth.shouldPersist, true);
+assert.deepEqual(revokeAuth.persistedSites, []);
+
+// 8. 无痕与私密容器 Cookie Store 绝对隔离 + 最小必要 URL 匹配
+assert.equal(isNormalDefaultCookieStore("0"), true);
+assert.equal(isNormalDefaultCookieStore("firefox-default"), true);
+assert.equal(isNormalDefaultCookieStore("1"), false);
+assert.equal(isNormalDefaultCookieStore("firefox-private"), false);
+assert.equal(isNormalDefaultCookieStore("firefox-container-1"), false);
+assert.equal(isNormalDefaultCookieStore(""), false);
+
+const stores = [
+  {{ id: "0", tabIds: [1, 2] }},
+  {{ id: "1", tabIds: [3] }},
+  {{ id: "firefox-default", tabIds: [4] }},
+  {{ id: "firefox-private", tabIds: [5] }},
+  {{ id: "firefox-container-1", tabIds: [6] }},
+];
+assert.deepEqual(
+  selectNormalCookieStoreIds(stores, [
+    {{ id: 1, incognito: false }},
+    {{ id: 3, incognito: true }},
+    {{ id: 4, incognito: false }},
+    {{ id: 5, incognito: true }},
+  ]),
+  ["0", "firefox-default"],
+);
+// 若某个 Store 异常关联了无痕标签页，必须整库剔除
+assert.deepEqual(
+  selectNormalCookieStoreIds([{{ id: "0", tabIds: [1, 99] }}], [{{ id: 99, incognito: true }}]),
+  [],
+);
+
+assert.equal(cookiePathMatches("/video/play", "/video"), true);
+assert.equal(cookiePathMatches("/videos/play", "/video"), false);
+
+const nowMs = 1_750_000_000_000;
+const mkCookie = (name, value, extra = {{}}) => ({{
+  name,
+  value,
+  domain: ".bilibili.com",
+  hostOnly: false,
+  path: "/",
+  secure: true,
+  httpOnly: false,
+  session: true,
+  storeId: "0",
+  ...extra,
+}});
+const filteredCookies = filterMinimalCookiesForUrl(
+  [
+    mkCookie("SESSDATA", "normal-ok", {{
+      httpOnly: true,
+      session: false,
+      expirationDate: 1_800_000_000,
+    }}),
+    mkCookie("SESSDATA", "incognito-leak", {{ storeId: "1" }}),
+    mkCookie("FF_PRIV", "priv-leak", {{ storeId: "firefox-private" }}),
+    mkCookie("CONTAINER_SID", "container-leak", {{ storeId: "firefox-container-2" }}),
+    mkCookie("WWW_ONLY", "no", {{ domain: "www.bilibili.com", hostOnly: true }}),
+    mkCookie("SPACE_TOKEN", "no", {{ path: "/space" }}),
+    mkCookie("EXPIRED", "old", {{ session: false, expirationDate: 1_700_000_000 }}),
+    mkCookie("EMBED_PART", "third", {{
+      partitionKey: {{ topLevelSite: "https://other-embedder.org" }},
+    }}),
+    mkCookie("BAD", "a\\r\\nEvil: 1"),
+    mkCookie("API_HINT", "v2", {{ domain: "api.bilibili.com", hostOnly: true, path: "/x" }}),
+  ],
+  "https://api.bilibili.com/x/playurl?bvid=1",
+  {{ nowMs }},
+);
+assert.deepEqual(
+  filteredCookies.cookies.map((c) => c.name),
+  ["API_HINT", "SESSDATA"],
+);
+assert.equal(filteredCookies.cookieHeader, "API_HINT=v2; SESSDATA=normal-ok");
+
+// HTTP 同源下严禁泄漏 Secure / __Secure- / __Host- Cookie
+const mkLocal = (name, value, secure) => ({{
+  name,
+  value,
+  domain: "intranet.local",
+  hostOnly: true,
+  path: "/",
+  secure,
+  session: true,
+  storeId: "0",
+}});
+const httpCookies = filterMinimalCookiesForUrl(
+  [
+    mkLocal("PLAIN", "1", false),
+    mkLocal("SEC_FLAG", "2", true),
+    mkLocal("__Secure-SID", "3", false),
+  ],
+  "http://intranet.local:8080/data",
+  {{ nowMs }},
+);
+assert.equal(httpCookies.cookieHeader, "PLAIN=1");
+
+// 9. 流清单上下文透传：受能力协商、非 DRM 与 1 MiB 帧预算严格约束
+const sampleM3u8 = "#EXTM3U\\n#EXT-X-VERSION:3\\n#EXTINF:4.0,\\nseg0.ts\\n";
+const hlsItem = {{
+  format: "HLS",
+  drm: false,
+  status: "supported",
+  manifestText: sampleM3u8,
+  manifestCapturedAt: 12345,
+}};
+assert.equal(buildStreamManifestAttachment(hlsItem, legacyCaps), null);
+assert.equal(buildStreamManifestAttachment({{ ...hlsItem, drm: true, status: "drm" }}, modernCaps), null);
+const validAttachment = buildStreamManifestAttachment(hlsItem, modernCaps);
+assert.deepEqual(validAttachment, {{ format: "hls", content: sampleM3u8, capturedAtMs: 12345 }});
+
+const baseReq = {{ url: "https://cdn.example.com/a.m3u8" }};
+const fitted = attachManifestWithinBudget(baseReq, validAttachment, 1024);
+assert.equal(fitted.streamManifest.content, sampleM3u8);
+const strippedWhenOverBudget = attachManifestWithinBudget(baseReq, validAttachment, 40);
+assert.equal(strippedWhenOverBudget.streamManifest, undefined);
 """
     result = subprocess.run(
         [node, "--input-type=module", "-e", script],
@@ -568,3 +810,300 @@ assert.equal(normalMatch.bestItem.url, "https://cdn.example.test/v2.mp4");
         check=False,
     )
     assert result.returncode == 0, f"Node 扩展逻辑测试失败：{result.stderr}"
+
+
+def test_background_cookie_assist_and_legacy_host_simulation() -> None:
+    node = shutil.which("node")
+    if not node:
+        return
+    bg_url = (browser_ext.EXT_SRC / "background.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+const EXT_ID = "pmollacndcnpihhfnhlmakahlehhinhg";
+const POPUP_URL = `chrome-extension://${{EXT_ID}}/popup/popup.html`;
+const storageDb = {{}};
+const cookieQueries = [];
+const hostSentMessages = [];
+let hostMode = "legacy";
+let pendingHostCookieReqs = [];
+let activeTab = {{
+  id: 10,
+  url: "https://www.example.com/watch/1",
+  title: "Sample Video",
+  incognito: false,
+}};
+let onMessageHandler = null;
+let onBeforeSendHeadersHandler = null;
+let onHeadersReceivedHandler = null;
+
+globalThis.fetch = async (url) => ({{
+  ok: true,
+  text: async () => "#EXTM3U\\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\\nv.m3u8\\n",
+}});
+
+globalThis.chrome = {{
+  runtime: {{
+    id: EXT_ID,
+    lastError: null,
+    getURL: (p) => `chrome-extension://${{EXT_ID}}/${{p}}`,
+    onInstalled: {{ addListener: () => {{}} }},
+    onStartup: {{ addListener: () => {{}} }},
+    onMessage: {{
+      addListener: (fn) => {{
+        onMessageHandler = fn;
+      }},
+    }},
+    connectNative: () => {{
+      const msgListeners = [];
+      return {{
+        onDisconnect: {{ addListener: () => {{}} }},
+        onMessage: {{ addListener: (fn) => msgListeners.push(fn) }},
+        disconnect: () => {{}},
+        postMessage: (msg) => {{
+          hostSentMessages.push(msg);
+          queueMicrotask(() => {{
+            const baseRules = {{
+              autoTakeover: true,
+              minSizeBytes: 2_000_000,
+              extensions: ["zip", "mp4"],
+              excludedSites: [],
+            }};
+            if (msg.type === "hello") {{
+              const reply = hostMode === "legacy"
+                ? {{
+                    id: msg.id,
+                    ok: true,
+                    connected: true,
+                    appRunning: true,
+                    hostVersion: "0.7.5",
+                    minExtensionVersion: "0.7.1",
+                    chooseVideo: true,
+                    rules: baseRules,
+                  }}
+                : {{
+                    id: msg.id,
+                    ok: true,
+                    connected: true,
+                    appRunning: true,
+                    hostVersion: "0.7.6",
+                    minExtensionVersion: "0.7.1",
+                    protocolVersion: 2,
+                    capabilities: ["choose_video", "site_cookies", "stream_manifest"],
+                    chooseVideo: true,
+                    rules: baseRules,
+                    cookieRequests: pendingHostCookieReqs.splice(0),
+                  }};
+              for (const fn of msgListeners) fn(reply);
+            }} else {{
+              for (const fn of msgListeners) {{
+                fn({{ id: msg.id, ok: true, accepted: true, appRunning: true, taskId: 1 }});
+              }}
+            }}
+          }});
+        }},
+      }};
+    }},
+  }},
+  action: {{
+    setBadgeText: () => {{}},
+    setBadgeBackgroundColor: () => {{}},
+  }},
+  alarms: {{
+    create: () => {{}},
+    onAlarm: {{ addListener: () => {{}} }},
+  }},
+  contextMenus: {{
+    removeAll: (cb) => cb && cb(),
+    create: () => {{}},
+    onClicked: {{ addListener: () => {{}} }},
+  }},
+  storage: {{
+    local: {{
+      get: (keys, cb) => {{
+        const out = {{}};
+        for (const k of keys) out[k] = storageDb[k];
+        cb(out);
+      }},
+      set: (obj, cb) => {{
+        Object.assign(storageDb, obj);
+        cb && cb();
+      }},
+    }},
+  }},
+  tabs: {{
+    query: (_q, cb) => cb([activeTab, {{ id: 99, url: "https://www.example.com/p", incognito: true }}]),
+    get: (id, cb) => cb(id === activeTab.id ? activeTab : null),
+    sendMessage: (_id, _m, _o, cb) => {{
+      const done = typeof _o === "function" ? _o : cb;
+      done && done(null);
+    }},
+    onCreated: {{ addListener: () => {{}} }},
+    onRemoved: {{ addListener: () => {{}} }},
+    onUpdated: {{ addListener: () => {{}} }},
+  }},
+  cookies: {{
+    getAllCookieStores: (cb) => cb([
+      {{ id: "0", tabIds: [10] }},
+      {{ id: "1", tabIds: [99] }},
+    ]),
+    getAll: (query, cb) => {{
+      cookieQueries.push(query);
+      const mk = (name, value, storeId) => ({{
+        name,
+        value,
+        domain: ".example.com",
+        hostOnly: false,
+        path: "/",
+        secure: true,
+        session: true,
+        storeId,
+      }});
+      if (query.storeId === "1") {{
+        cb([mk("SID", "INCOGNITO_SECRET", "1")]);
+        return;
+      }}
+      cb([mk("SID", "NORMAL_USER", "0"), mk("LEAK", "INCOGNITO_MIX", "1")]);
+    }},
+  }},
+  webRequest: {{
+    onBeforeRequest: {{ addListener: () => {{}} }},
+    onBeforeSendHeaders: {{
+      addListener: (fn) => {{
+        onBeforeSendHeadersHandler = fn;
+      }},
+    }},
+    onHeadersReceived: {{
+      addListener: (fn) => {{
+        onHeadersReceivedHandler = fn;
+      }},
+    }},
+  }},
+}};
+
+function callBg(msg, sender = {{ id: EXT_ID, url: POPUP_URL }}) {{
+  return new Promise((resolve) => {{
+    const asyncRet = onMessageHandler(msg, sender, (res) => resolve(res));
+    if (asyncRet === false) resolve(null);
+  }});
+}}
+
+await import("{bg_url}");
+await new Promise((r) => setTimeout(r, 40));
+
+// A. 旧宿主 (0.7.5) 模式：嗅探 HLS 并验证 choose_video 绝不附加 streamManifest（兼容 deny_unknown_fields）
+onBeforeSendHeadersHandler({{
+  requestId: "r1",
+  tabId: 10,
+  frameId: 0,
+  method: "GET",
+  url: "https://www.example.com/live/master.m3u8?token=once",
+  requestHeaders: [{{ name: "X-Playback-Token", value: "tok-123" }}],
+}});
+onHeadersReceivedHandler({{
+  requestId: "r1",
+  tabId: 10,
+  frameId: 0,
+  method: "GET",
+  statusCode: 200,
+  url: "https://www.example.com/live/master.m3u8?token=once",
+  responseHeaders: [{{ name: "content-type", value: "application/vnd.apple.mpegurl" }}],
+}});
+await new Promise((r) => setTimeout(r, 60));
+
+const legacyState = await callBg({{ type: "popup_state" }});
+assert.equal(legacyState.host.protocolVersion, 1);
+assert.equal(legacyState.host.siteCookies, false);
+assert.equal(legacyState.media.length, 1);
+// UI 视图绝不暴露原始清单文本
+assert.equal(legacyState.media[0].manifestText, undefined);
+assert.equal(legacyState.media[0].hasManifest, true);
+
+await callBg({{
+  type: "popup_choose_video",
+  keys: [legacyState.media[0].key],
+  tabId: 10,
+  pageUrl: activeTab.url,
+}});
+const legacyChooseMsg = hostSentMessages.find((m) => m.type === "choose_video");
+assert.deepEqual(
+  Object.keys(legacyChooseMsg.items[0]).sort(),
+  ["downloadable", "drm", "frameId", "headers", "label", "url"],
+);
+assert.equal(
+  legacyChooseMsg.items[0].headers.some(([k, v]) => k === "X-Playback-Token" && v === "tok-123"),
+  true,
+);
+
+// B. 切换至新宿主 (0.7.6)：未授权站点绝不自动读 Cookie；恶意网页发送授权消息被拒绝
+hostMode = "modern";
+cookieQueries.length = 0;
+pendingHostCookieReqs.push({{
+  requestId: "creq-1",
+  url: "https://www.example.com/vip/stream",
+}});
+const modernState = await callBg({{ type: "popup_state" }});
+await new Promise((r) => setTimeout(r, 30));
+assert.equal(modernState.host.siteCookies, true);
+assert.equal(cookieQueries.length, 0);
+
+const spoofAttempt = await callBg(
+  {{ type: "popup_cookie_respond_request", requestId: "creq-1", decision: "allow_remember" }},
+  {{ id: EXT_ID, url: "https://evil.example.org/attack", tab: {{ id: 77 }} }},
+);
+assert.equal(spoofAttempt.code, "invalid-caller");
+
+// 弹窗明确授权：仅查询 storeId === "0"，绝不泄漏无痕凭据，且记忆站点到 storage.local
+const allowRes = await callBg({{
+  type: "popup_cookie_respond_request",
+  requestId: "creq-1",
+  decision: "allow_remember",
+}});
+assert.equal(allowRes.ok, true);
+assert.deepEqual(allowRes.authorizedSites, ["example.com"]);
+assert.equal(cookieQueries.every((q) => q.storeId === "0"), true);
+const cookieDeliver = hostSentMessages.find(
+  (m) => m.type === "site_cookies_result" && m.requestId === "creq-1",
+);
+assert.equal(cookieDeliver.status, "granted");
+assert.equal(cookieDeliver.cookieHeader, "SID=NORMAL_USER");
+
+// 新宿主下 choose_video 附带 streamManifest
+hostSentMessages.length = 0;
+await callBg({{
+  type: "popup_choose_video",
+  keys: [legacyState.media[0].key],
+  tabId: 10,
+  pageUrl: activeTab.url,
+}});
+const modernChooseMsg = hostSentMessages.find((m) => m.type === "choose_video");
+assert.equal(modernChooseMsg.items[0].streamManifest.format, "hls");
+
+// 即使 example.com 已授权，向 http:// 明文降级请求 Cookie 也必须被拦截且不查 Cookie
+cookieQueries.length = 0;
+pendingHostCookieReqs.push({{
+  requestId: "creq-downgrade",
+  url: "http://www.example.com/vip/stream",
+}});
+await callBg({{ type: "popup_state" }});
+await new Promise((r) => setTimeout(r, 30));
+assert.equal(cookieQueries.length, 0);
+
+// 一键撤销全部授权后，再次查询不再自动读取 Cookie
+const revokeRes = await callBg({{ type: "popup_cookie_revoke_all" }});
+assert.deepEqual(revokeRes.authorizedSites, []);
+pendingHostCookieReqs.push({{
+  requestId: "creq-after-revoke",
+  url: "https://www.example.com/vip/stream",
+}});
+await callBg({{ type: "popup_state" }});
+await new Promise((r) => setTimeout(r, 30));
+assert.equal(cookieQueries.length, 0);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"后台站点 Cookie 与降级模拟测试失败：{result.stderr}"

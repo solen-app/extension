@@ -227,5 +227,53 @@
   "errSolenRejected": {
     "message": "Solen 拒絕了本次下載請求",
     "description": "Fallback message when Solen desktop rejects a handoff"
+  },
+  "cookieAuthToggleLabel": {
+    "message": "允許向 Solen 提供此網站的登入狀態",
+    "description": "Per-site toggle to allow sharing normal-window cookies with Solen desktop"
+  },
+  "cookieAuthNormalOnlyHint": {
+    "message": "僅限一般視窗，不含私密瀏覽",
+    "description": "Privacy note confirming private browsing cookies are never read"
+  },
+  "cookieAuthIncognitoDisabled": {
+    "message": "私密視窗不提供網站登入狀態授權",
+    "description": "Error when attempting cookie authorization in an incognito window"
+  },
+  "cookiePromptTitle": {
+    "message": "Solen 請求讀取 $SITE$ 的登入狀態",
+    "placeholders": {
+      "site": { "content": "$1" }
+    }
+  },
+  "cookiePromptDetail": {
+    "message": "僅傳輸一般瀏覽視窗中符合目標網址的必要 Cookie，絕不讀取私密視窗，可隨時撤銷。",
+    "description": "Explanation shown when desktop requests site cookies"
+  },
+  "cookieBtnDeny": {
+    "message": "拒絕",
+    "description": "Deny site cookie request"
+  },
+  "cookieBtnOnce": {
+    "message": "僅本次",
+    "description": "Allow site cookie request once without saving"
+  },
+  "cookieBtnAllowSite": {
+    "message": "允許此網站",
+    "description": "Allow and remember site cookie authorization"
+  },
+  "cookieAuthorizedCount": {
+    "message": "已授權網站（$COUNT$）",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "cookieBtnRevokeOne": {
+    "message": "撤銷",
+    "description": "Revoke cookie authorization for a single site"
+  },
+  "cookieBtnRevokeAll": {
+    "message": "全部撤銷",
+    "description": "Revoke all authorized cookie sites"
   }
 }

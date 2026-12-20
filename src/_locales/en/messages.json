@@ -227,5 +227,53 @@
   "errSolenRejected": {
     "message": "Solen rejected the download request",
     "description": "Fallback message when Solen desktop rejects a handoff"
+  },
+  "cookieAuthToggleLabel": {
+    "message": "Allow sharing sign-in cookies for this site",
+    "description": "Per-site toggle to allow sharing normal-window cookies with Solen desktop"
+  },
+  "cookieAuthNormalOnlyHint": {
+    "message": "Normal windows only; excludes private browsing",
+    "description": "Privacy note confirming private browsing cookies are never read"
+  },
+  "cookieAuthIncognitoDisabled": {
+    "message": "Site cookie authorization is disabled in private windows",
+    "description": "Error when attempting cookie authorization in an incognito window"
+  },
+  "cookiePromptTitle": {
+    "message": "Solen requested sign-in cookies for $SITE$",
+    "placeholders": {
+      "site": { "content": "$1" }
+    }
+  },
+  "cookiePromptDetail": {
+    "message": "Only matching cookies from normal windows are sent in memory. Private windows are never accessed, and access can be revoked anytime.",
+    "description": "Explanation shown when desktop requests site cookies"
+  },
+  "cookieBtnDeny": {
+    "message": "Deny",
+    "description": "Deny site cookie request"
+  },
+  "cookieBtnOnce": {
+    "message": "Allow once",
+    "description": "Allow site cookie request once without saving"
+  },
+  "cookieBtnAllowSite": {
+    "message": "Allow site",
+    "description": "Allow and remember site cookie authorization"
+  },
+  "cookieAuthorizedCount": {
+    "message": "Authorized sites ($COUNT$)",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "cookieBtnRevokeOne": {
+    "message": "Revoke",
+    "description": "Revoke cookie authorization for a single site"
+  },
+  "cookieBtnRevokeAll": {
+    "message": "Revoke all",
+    "description": "Revoke all authorized cookie sites"
   }
 }

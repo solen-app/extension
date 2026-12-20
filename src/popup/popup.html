@@ -38,6 +38,32 @@
           <span class="switch-track" aria-hidden="true"></span>
         </label>
       </div>
+      <div id="cookie-prompt-box" class="cookie-prompt-box hidden">
+        <div id="cookie-prompt-title" class="cookie-prompt-title"></div>
+        <div id="cookie-prompt-detail" class="cookie-prompt-detail"></div>
+        <div class="cookie-prompt-actions">
+          <button id="btn-cookie-deny" class="btn btn-secondary btn-compact" type="button"></button>
+          <button id="btn-cookie-once" class="btn btn-secondary btn-compact" type="button"></button>
+          <button id="btn-cookie-allow" class="btn btn-primary btn-compact" type="button"></button>
+        </div>
+      </div>
+      <div id="site-cookie-row" class="site-toggle-row hidden">
+        <label id="site-cookie-current-wrap" class="site-toggle-label" for="chk-site-cookie">
+          <span class="site-toggle-text">
+            <span id="site-cookie-title" class="site-toggle-title"></span>
+            <span id="site-cookie-host" class="site-toggle-host"></span>
+          </span>
+          <input id="chk-site-cookie" type="checkbox" class="switch-input" />
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+        <div id="cookie-sites-manage" class="cookie-sites-manage hidden">
+          <div class="cookie-sites-header">
+            <button id="btn-toggle-cookie-sites" class="btn-link" type="button"></button>
+            <button id="btn-revoke-all-cookies" class="btn-link danger" type="button"></button>
+          </div>
+          <div id="cookie-sites-list" class="cookie-sites-list hidden"></div>
+        </div>
+      </div>
     </section>
 
     <section class="media-section">

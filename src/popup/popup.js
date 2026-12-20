@@ -31,6 +31,21 @@ const elSiteOverlayTitle = document.getElementById("site-overlay-title");
 const elSiteOverlayHost = document.getElementById("site-overlay-host");
 const elSiteOverlayIncognito = document.getElementById("site-overlay-incognito");
 const elChkSiteOverlay = document.getElementById("chk-site-overlay");
+const elCookiePromptBox = document.getElementById("cookie-prompt-box");
+const elCookiePromptTitle = document.getElementById("cookie-prompt-title");
+const elCookiePromptDetail = document.getElementById("cookie-prompt-detail");
+const elBtnCookieDeny = document.getElementById("btn-cookie-deny");
+const elBtnCookieOnce = document.getElementById("btn-cookie-once");
+const elBtnCookieAllow = document.getElementById("btn-cookie-allow");
+const elSiteCookieRow = document.getElementById("site-cookie-row");
+const elSiteCookieCurrentWrap = document.getElementById("site-cookie-current-wrap");
+const elSiteCookieTitle = document.getElementById("site-cookie-title");
+const elSiteCookieHost = document.getElementById("site-cookie-host");
+const elChkSiteCookie = document.getElementById("chk-site-cookie");
+const elCookieSitesManage = document.getElementById("cookie-sites-manage");
+const elBtnToggleCookieSites = document.getElementById("btn-toggle-cookie-sites");
+const elBtnRevokeAllCookies = document.getElementById("btn-revoke-all-cookies");
+const elCookieSitesList = document.getElementById("cookie-sites-list");
 const elMediaHeading = document.getElementById("media-heading");
 const elMediaSummary = document.getElementById("media-summary");
 const elMediaBatchBar = document.getElementById("media-batch-bar");
@@ -48,6 +63,7 @@ const elShortcut = document.getElementById("shortcut-hint");
 const selectedKeys = new Set();
 /** @type {Record<string, any> | null} */
 let currentState = null;
+let cookieSitesExpanded = false;
 
 function initStaticText() {
   elBtnChooseVideo.textContent = msg("btnChooseVideo");
@@ -58,6 +74,12 @@ function initStaticText() {
   elIncognito.textContent = msg("incognitoNotice");
   elSiteOverlayTitle.textContent = msg("overlayToggleLabel");
   elSiteOverlayIncognito.textContent = msg("overlayToggleIncognitoHint");
+  elSiteCookieTitle.textContent = msg("cookieAuthToggleLabel");
+  elCookiePromptDetail.textContent = msg("cookiePromptDetail");
+  elBtnCookieDeny.textContent = msg("cookieBtnDeny");
+  elBtnCookieOnce.textContent = msg("cookieBtnOnce");
+  elBtnCookieAllow.textContent = msg("cookieBtnAllowSite");
+  elBtnRevokeAllCookies.textContent = msg("cookieBtnRevokeAll");
   elSelectAllText.textContent = msg("selectAllDownloadable");
   const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
   elShortcut.textContent = msg(isMac ? "shortcutHintMac" : "shortcutHintOther");
@@ -140,6 +162,84 @@ function renderStatus(state) {
     elSiteOverlayIncognito.classList.toggle("hidden", !incognito);
   } else {
     elSiteOverlayRow.classList.add("hidden");
+  }
+
+  renderCookieAuthorization(state);
+}
+
+function renderCookieAuthorization(state) {
+  const incognito = Boolean(state.tab?.incognito);
+  const cookieAuth = state.cookieAuth || {};
+  const pending = Array.isArray(cookieAuth.pendingRequests) ? cookieAuth.pendingRequests : [];
+  const authorizedSites = Array.isArray(cookieAuth.authorizedSites) ? cookieAuth.authorizedSites : [];
+  const currentAuthKey = cookieAuth.currentAuthKey || "";
+  const currentSite = cookieAuth.currentSite || "";
+
+  if (!incognito && pending.length > 0) {
+    const first = pending[0];
+    elCookiePromptBox.classList.remove("hidden");
+    elCookiePromptTitle.textContent = msg("cookiePromptTitle", [first.site]);
+    elCookiePromptBox.dataset.requestId = first.requestId;
+  } else {
+    elCookiePromptBox.classList.add("hidden");
+    delete elCookiePromptBox.dataset.requestId;
+  }
+
+  const showCurrentToggle = !incognito && Boolean(currentAuthKey);
+  const showManageList = !incognito && authorizedSites.length > 0;
+  if (!showCurrentToggle && !showManageList) {
+    elSiteCookieRow.classList.add("hidden");
+    return;
+  }
+  elSiteCookieRow.classList.remove("hidden");
+
+  if (showCurrentToggle) {
+    elSiteCookieCurrentWrap.classList.remove("hidden");
+    elSiteCookieHost.textContent = `${currentSite} · ${msg("cookieAuthNormalOnlyHint")}`;
+    elChkSiteCookie.checked = Boolean(cookieAuth.currentAuthorized);
+  } else {
+    elSiteCookieCurrentWrap.classList.add("hidden");
+  }
+
+  if (showManageList) {
+    elCookieSitesManage.classList.remove("hidden");
+    elBtnToggleCookieSites.textContent = msg("cookieAuthorizedCount", [String(authorizedSites.length)]);
+    elCookieSitesList.classList.toggle("hidden", !cookieSitesExpanded);
+    elCookieSitesList.replaceChildren();
+    for (const siteKey of authorizedSites) {
+      const item = document.createElement("div");
+      item.className = "cookie-site-item";
+      const label = document.createElement("span");
+      label.className = "cookie-site-name";
+      label.textContent = siteKey;
+      const revokeBtn = document.createElement("button");
+      revokeBtn.type = "button";
+      revokeBtn.className = "btn-link danger";
+      revokeBtn.textContent = msg("cookieBtnRevokeOne");
+      revokeBtn.addEventListener("click", async () => {
+        revokeBtn.disabled = true;
+        try {
+          const res = await sendBg({
+            type: "popup_cookie_set_site",
+            authKey: siteKey,
+            authorized: false,
+          });
+          if (res?.ok) {
+            await refresh();
+          }
+        } finally {
+          revokeBtn.disabled = false;
+        }
+      });
+      item.appendChild(label);
+      item.appendChild(revokeBtn);
+      elCookieSitesList.appendChild(item);
+    }
+  } else {
+    cookieSitesExpanded = false;
+    elCookieSitesManage.classList.add("hidden");
+    elCookieSitesList.classList.add("hidden");
+    elCookieSitesList.replaceChildren();
   }
 }
 
@@ -381,6 +481,88 @@ elChkSiteOverlay.addEventListener("change", async () => {
   } finally {
     elChkSiteOverlay.disabled = false;
   }
+});
+
+elChkSiteCookie.addEventListener("change", async () => {
+  const authorized = elChkSiteCookie.checked;
+  const authKey = currentState?.cookieAuth?.currentAuthKey || "";
+  if (!authKey) {
+    elChkSiteCookie.checked = false;
+    return;
+  }
+  elChkSiteCookie.disabled = true;
+  try {
+    const res = await sendBg({
+      type: "popup_cookie_set_site",
+      authKey,
+      authorized,
+      pageUrl: currentState?.tab?.url || "",
+    });
+    if (res?.ok) {
+      await refresh();
+    } else {
+      elChkSiteCookie.checked = !authorized;
+      if (res?.message) showFeedback(res.message);
+    }
+  } catch {
+    elChkSiteCookie.checked = !authorized;
+  } finally {
+    elChkSiteCookie.disabled = false;
+  }
+});
+
+elBtnToggleCookieSites.addEventListener("click", () => {
+  cookieSitesExpanded = !cookieSitesExpanded;
+  if (currentState) {
+    renderCookieAuthorization(currentState);
+  }
+});
+
+elBtnRevokeAllCookies.addEventListener("click", async () => {
+  elBtnRevokeAllCookies.disabled = true;
+  try {
+    const res = await sendBg({ type: "popup_cookie_revoke_all" });
+    if (res?.ok) {
+      cookieSitesExpanded = false;
+      await refresh();
+    }
+  } finally {
+    elBtnRevokeAllCookies.disabled = false;
+  }
+});
+
+async function respondCookiePrompt(decision) {
+  const requestId = elCookiePromptBox.dataset.requestId;
+  if (!requestId) return;
+  elBtnCookieDeny.disabled = true;
+  elBtnCookieOnce.disabled = true;
+  elBtnCookieAllow.disabled = true;
+  try {
+    const res = await sendBg({
+      type: "popup_cookie_respond_request",
+      requestId,
+      decision,
+    });
+    if (res?.ok) {
+      await refresh();
+    } else if (res?.message) {
+      showFeedback(res.message);
+    }
+  } finally {
+    elBtnCookieDeny.disabled = false;
+    elBtnCookieOnce.disabled = false;
+    elBtnCookieAllow.disabled = false;
+  }
+}
+
+elBtnCookieDeny.addEventListener("click", () => {
+  void respondCookiePrompt("deny");
+});
+elBtnCookieOnce.addEventListener("click", () => {
+  void respondCookiePrompt("allow_once");
+});
+elBtnCookieAllow.addEventListener("click", () => {
+  void respondCookiePrompt("allow_remember");
 });
 
 elRefresh.addEventListener("click", () => {
