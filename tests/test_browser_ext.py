@@ -1481,11 +1481,18 @@ assert.equal(isVersionBelowMinimum("invalid", "0.7.1"), true);
 const macZhUrls = resolveOfficialDownloadUrls({{
   platformOs: "mac",
   browser: "firefox",
-  uiLanguage: "zh-CN",
+  uiLanguage: "zh_CN",
 }});
 assert.equal(macZhUrls.directInstallerUrl, "https://solenapp.org/dl/macos");
 assert.equal(macZhUrls.downloadPageUrl, "https://solenapp.org/zh/download");
 assert.equal(macZhUrls.extensionUpdateUrl, "https://solenapp.org/zh/extensions/firefox");
+
+const twZhUrls = resolveOfficialDownloadUrls({{
+  platformOs: "mac",
+  browser: "chrome",
+  uiLanguage: "zh_TW",
+}});
+assert.equal(twZhUrls.downloadPageUrl, "https://solenapp.org/zh/download");
 
 const winEnUrls = resolveOfficialDownloadUrls({{
   platformOs: "win",
@@ -1498,6 +1505,7 @@ assert.equal(winEnUrls.extensionUpdateUrl, "https://solenapp.org/extensions/edge
 
 assert.equal(isOfficialGuideUrl("https://solenapp.org/dl/macos"), true);
 assert.equal(isOfficialGuideUrl("https://solenapp.org/zh/download"), true);
+assert.equal(isOfficialGuideUrl("https://user:pass@solenapp.org/dl/macos"), false);
 assert.equal(isOfficialGuideUrl("http://solenapp.org/download"), false);
 assert.equal(isOfficialGuideUrl("https://solenapp.org.evil.example/dl/macos"), false);
 assert.equal(isOfficialGuideUrl("javascript:alert(1)"), false);
@@ -1545,7 +1553,7 @@ const dWinForcePortable = diagnoseHostStatus({{
 }});
 assert.equal(dWinForcePortable.state, "windows_portable_unregistered");
 
-// 4. 版本低于最低兼容线（宿主过低 vs 扩展过低）
+// 4. 版本低于最低兼容线（宿主过低、缺失 hostVersion vs 扩展过低）
 const dHostOld = diagnoseHostStatus({{
   host: {{ reachable: true, appRunning: true, hostVersion: "0.6.4", minExtensionVersion: "0.7.1" }},
   extensionVersion: "0.8.0",
@@ -1554,20 +1562,30 @@ const dHostOld = diagnoseHostStatus({{
 }});
 assert.equal(dHostOld.state, "version_outdated");
 assert.equal(dHostOld.outdatedSide, "host");
-assert.equal(dHostOld.currentVersion, "0.6.4");
-assert.equal(dHostOld.requiredVersion, "0.7.1");
+assert.equal(dHostOld.currentVersion, "v0.6.4");
+assert.equal(dHostOld.requiredVersion, "v0.7.1");
 assert.equal(dHostOld.primaryUrl, "https://solenapp.org/download");
+
+const dHostMissingVer = diagnoseHostStatus({{
+  host: {{ reachable: true, appRunning: true, hostVersion: "", minExtensionVersion: "0.7.1" }},
+  extensionVersion: "0.8.0",
+  minHostVersion: "0.7.1",
+}});
+assert.equal(dHostMissingVer.state, "version_outdated");
+assert.equal(dHostMissingVer.outdatedSide, "host");
+assert.equal(dHostMissingVer.currentVersion, "—");
+assert.equal(dHostMissingVer.requiredVersion, "v0.7.1");
 
 const dExtOld = diagnoseHostStatus({{
   host: {{ reachable: true, appRunning: true, hostVersion: "1.0.0", minExtensionVersion: "0.9.0" }},
   extensionVersion: "0.8.0",
   browser: "firefox",
-  uiLanguage: "zh-TW",
+  uiLanguage: "zh_TW",
 }});
 assert.equal(dExtOld.state, "version_outdated");
 assert.equal(dExtOld.outdatedSide, "extension");
-assert.equal(dExtOld.currentVersion, "0.8.0");
-assert.equal(dExtOld.requiredVersion, "0.9.0");
+assert.equal(dExtOld.currentVersion, "v0.8.0");
+assert.equal(dExtOld.requiredVersion, "v0.9.0");
 assert.equal(dExtOld.primaryUrl, "https://solenapp.org/zh/extensions/firefox");
 
 // 5. 正常就绪

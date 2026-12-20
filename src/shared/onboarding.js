@@ -51,6 +51,20 @@ export function parseSemverTriple(raw) {
 }
 
 /**
+ * 格式化展示用版本号标签（带 `v` 前缀；缺失或空白时返回 `"—"`，避免产生 `"vunknown"`）。
+ *
+ * @param {string | null | undefined} raw
+ * @returns {string}
+ */
+export function formatVersionLabel(raw) {
+  if (typeof raw !== "string") {
+    return "—";
+  }
+  const trimmed = raw.trim().replace(/^v/i, "");
+  return trimmed ? `v${trimmed}` : "—";
+}
+
+/**
  * 判断 `version` 是否低于最低兼容版本 `minimum`（`version` 无法解析时视为过旧）。
  *
  * @param {string | null | undefined} version
@@ -108,7 +122,7 @@ export function normalizePlatformOs(rawPlatform) {
  */
 export function resolveOfficialDownloadUrls(params = {}) {
   const platformOs = normalizePlatformOs(params.platformOs);
-  const isZh = /^zh\b/i.test(String(params.uiLanguage || ""));
+  const isZh = /^zh(?:[-_]|$)/i.test(String(params.uiLanguage || "").trim());
   const langPrefix = isZh ? "/zh" : "";
   const installerSlug = platformOs === "mac" ? "macos" : platformOs === "win" ? "windows" : "linux";
   const browserCode = ["chrome", "edge", "firefox"].includes(String(params.browser || "").toLowerCase())
@@ -132,7 +146,12 @@ export function resolveOfficialDownloadUrls(params = {}) {
 export function isOfficialGuideUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.origin === OFFICIAL_SITE_ORIGIN && parsed.protocol === "https:";
+    return (
+      parsed.origin === OFFICIAL_SITE_ORIGIN &&
+      parsed.protocol === "https:" &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }
@@ -199,8 +218,8 @@ export function diagnoseHostStatus(input = {}) {
         state: "version_outdated",
         platformOs: urls.platformOs,
         outdatedSide: "extension",
-        currentVersion: extVer,
-        requiredVersion: minExtRequired,
+        currentVersion: formatVersionLabel(extVer),
+        requiredVersion: formatVersionLabel(minExtRequired),
         hostVersion: hostVer,
         primaryUrl: urls.extensionUpdateUrl,
         directInstallerUrl: urls.directInstallerUrl,
@@ -208,13 +227,13 @@ export function diagnoseHostStatus(input = {}) {
         canSwitchPortableGuide: false,
       };
     }
-    if (host.code === "host-outdated" || (hostVer && isVersionBelowMinimum(hostVer, minHostVer))) {
+    if (host.code === "host-outdated" || isVersionBelowMinimum(hostVer, minHostVer)) {
       return {
         state: "version_outdated",
         platformOs: urls.platformOs,
         outdatedSide: "host",
-        currentVersion: hostVer || "unknown",
-        requiredVersion: minHostVer,
+        currentVersion: formatVersionLabel(hostVer),
+        requiredVersion: formatVersionLabel(minHostVer),
         hostVersion: hostVer,
         primaryUrl: urls.downloadPageUrl,
         directInstallerUrl: urls.directInstallerUrl,
@@ -227,8 +246,8 @@ export function diagnoseHostStatus(input = {}) {
         state: "ready",
         platformOs: urls.platformOs,
         outdatedSide: null,
-        currentVersion: extVer,
-        requiredVersion: minExtRequired,
+        currentVersion: formatVersionLabel(extVer),
+        requiredVersion: formatVersionLabel(minExtRequired),
         hostVersion: hostVer,
         primaryUrl: "",
         directInstallerUrl: urls.directInstallerUrl,
@@ -240,8 +259,8 @@ export function diagnoseHostStatus(input = {}) {
       state: "app_not_running",
       platformOs: urls.platformOs,
       outdatedSide: null,
-      currentVersion: extVer,
-      requiredVersion: minExtRequired,
+      currentVersion: formatVersionLabel(extVer),
+      requiredVersion: formatVersionLabel(minExtRequired),
       hostVersion: hostVer,
       primaryUrl: "",
       directInstallerUrl: urls.directInstallerUrl,

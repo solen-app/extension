@@ -335,7 +335,7 @@
     "description": "Title when Windows portable build has not registered native messaging"
   },
   "statusWinPortableDetail": {
-    "message": "便携版不会自动写入系统注册表（移动目录后亦需重新注册）。请打开 solen.exe，依次进入「设置 → 浏览器扩展」并点击「注册」。",
+    "message": "便携版不会自动写入系统注册表（移动目录后亦需重新注册）。请打开 solen.exe，依次进入「设置 → 浏览器扩展」并点击「重新注册」。",
     "description": "Step-by-step instructions for Windows portable first-time registration"
   },
   "btnPortableRegisteredRecheck": {
@@ -355,7 +355,7 @@
     "description": "Title when desktop host version is below minimum required"
   },
   "statusHostOutdatedDetail": {
-    "message": "当前桌面端版本为 v$CURRENT$，本扩展要求 v$REQUIRED$ 或更高版本。升级前已暂停自动接管。",
+    "message": "当前桌面端版本为 $CURRENT$，本扩展要求 $REQUIRED$ 或更高版本。升级前已暂停自动接管。",
     "placeholders": {
       "current": { "content": "$1" },
       "required": { "content": "$2" }
@@ -366,7 +366,7 @@
     "description": "Title when extension version is below desktop minimum required"
   },
   "statusExtOutdatedDetail": {
-    "message": "当前扩展版本为 v$CURRENT$，Solen 桌面端要求 v$REQUIRED$ 或更高版本。升级前已暂停自动接管。",
+    "message": "当前扩展版本为 $CURRENT$，Solen 桌面端要求 $REQUIRED$ 或更高版本。升级前已暂停自动接管。",
     "placeholders": {
       "current": { "content": "$1" },
       "required": { "content": "$2" }
