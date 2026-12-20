@@ -1,0 +1,7 @@
+{
+  "native_host_name": "org.solenapp.solen",
+  "chromium_extension_id": "pmollacndcnpihhfnhlmakahlehhinhg",
+  "firefox_extension_id": "browser-extension@solenapp.org",
+  "min_extension_version": "0.7.1",
+  "max_batch_items": 2000
+}

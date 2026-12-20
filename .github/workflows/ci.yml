@@ -1,0 +1,32 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@v5
+      - name: 静态检查与单元测试
+        run: bash scripts/check.sh
+      - name: 确定性双打包核验
+        run: |
+          uv run --no-sync python scripts/browser_ext.py build --out dist/first
+          uv run --no-sync python scripts/browser_ext.py build --out dist/second
+          cmp -s dist/first/solen-extension-chromium.zip dist/second/solen-extension-chromium.zip
+          cmp -s dist/first/solen-extension-firefox.zip dist/second/solen-extension-firefox.zip
