@@ -87,6 +87,31 @@ body {
   background: var(--warn);
 }
 
+.dot.danger {
+  background: var(--danger);
+}
+
+.onboarding-guide {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.onboarding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.onboarding-switch {
+  align-self: flex-start;
+  text-align: left;
+}
+
 .status-text {
   min-width: 0;
   flex: 1;

@@ -285,5 +285,99 @@
   "overlayDefaultSilentHint": {
     "message": "辦公與會議網站預設靜默，可手動開啟",
     "description": "Hint shown in popup for sites muted by default"
+  },
+  "platformMac": {
+    "message": "macOS",
+    "description": "macOS platform display name"
+  },
+  "platformWin": {
+    "message": "Windows",
+    "description": "Windows platform display name"
+  },
+  "platformLinux": {
+    "message": "Linux",
+    "description": "Linux platform display name"
+  },
+  "statusNotInstalled": {
+    "message": "尚未安裝 Solen 桌面端",
+    "description": "Status title when Solen desktop is not installed"
+  },
+  "statusNotInstalledDetail": {
+    "message": "安裝並開啟 Solen 桌面端後將自動完成瀏覽器連線，未安裝期間下載由瀏覽器處理。",
+    "description": "Guidance when Solen desktop is not installed"
+  },
+  "btnDownloadAppForOs": {
+    "message": "下載 Solen（$OS$）",
+    "placeholders": {
+      "os": { "content": "$1" }
+    }
+  },
+  "btnOpenDownloadPage": {
+    "message": "前往官網下載頁",
+    "description": "Open official Solen downloads page"
+  },
+  "btnRecheckConnection": {
+    "message": "重新偵測",
+    "description": "Re-probe desktop host connection"
+  },
+  "btnRecheckRunning": {
+    "message": "已啟動，重新偵測",
+    "description": "Re-probe connection after launching Solen"
+  },
+  "statusNotRunningWithVer": {
+    "message": "Solen 未執行（v$VER$）",
+    "placeholders": {
+      "ver": { "content": "$1" }
+    }
+  },
+  "statusWinPortableTitle": {
+    "message": "Windows 可攜版尚未註冊",
+    "description": "Title when Windows portable build has not registered native messaging"
+  },
+  "statusWinPortableDetail": {
+    "message": "可攜版不會自動寫入系統登錄檔（移動資料夾後亦需重新註冊）。請開啟 solen.exe，依序進入「設定 → 瀏覽器擴充功能」並點擊「註冊」。",
+    "description": "Step-by-step instructions for Windows portable first-time registration"
+  },
+  "btnPortableRegisteredRecheck": {
+    "message": "已完成註冊，重新偵測",
+    "description": "Recheck connection after registering Windows portable build"
+  },
+  "btnSwitchToPortableGuide": {
+    "message": "使用 Windows 可攜版？查看首次註冊步驟",
+    "description": "Switch onboarding card to Windows portable registration guide"
+  },
+  "btnSwitchBackToInstallGuide": {
+    "message": "尚未下載？返回安裝檔下載",
+    "description": "Switch onboarding card back to standard installer guide"
+  },
+  "statusHostOutdatedTitle": {
+    "message": "Solen 桌面端版本過舊",
+    "description": "Title when desktop host version is below minimum required"
+  },
+  "statusHostOutdatedDetail": {
+    "message": "目前桌面端版本為 v$CURRENT$，本擴充功能需要 v$REQUIRED$ 或更新版本。升級前已暫停自動接管。",
+    "placeholders": {
+      "current": { "content": "$1" },
+      "required": { "content": "$2" }
+    }
+  },
+  "statusExtOutdatedTitle": {
+    "message": "瀏覽器擴充功能版本過舊",
+    "description": "Title when extension version is below desktop minimum required"
+  },
+  "statusExtOutdatedDetail": {
+    "message": "目前擴充功能版本為 v$CURRENT$，Solen 桌面端需要 v$REQUIRED$ 或更新版本。升級前已暫停自動接管。",
+    "placeholders": {
+      "current": { "content": "$1" },
+      "required": { "content": "$2" }
+    }
+  },
+  "btnUpdateDesktopApp": {
+    "message": "下載新版 Solen",
+    "description": "Open official downloads page to update Solen desktop"
+  },
+  "btnUpdateExtension": {
+    "message": "更新瀏覽器擴充功能",
+    "description": "Open official browser extension update page"
   }
 }

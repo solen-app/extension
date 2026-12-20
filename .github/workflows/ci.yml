@@ -15,14 +15,18 @@ defaults:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
       - uses: astral-sh/setup-uv@v5
-      - name: 静态检查与单元测试
+      - name: 安装依赖与 Playwright 双引擎浏览器
+        run: |
+          uv sync
+          uv run --no-sync playwright install --with-deps chromium firefox
+      - name: 静态检查、单元测试与 Playwright 双引擎 E2E
         run: bash scripts/check.sh
       - name: 确定性双打包核验
         run: |

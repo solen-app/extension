@@ -1,5 +1,6 @@
 import { canChooseVideo, formatBytes, formatDuration } from "../shared/media.js";
 import { api } from "../shared/native.js";
+import { diagnoseHostStatus } from "../shared/onboarding.js";
 
 function msg(key, substitutions) {
   return api.i18n.getMessage(key, substitutions) || key;
@@ -22,9 +23,14 @@ function sendBg(payload) {
 
 const elRefresh = document.getElementById("btn-refresh");
 const elSettings = document.getElementById("btn-settings");
+const elStatusCard = document.getElementById("status-card");
 const elStatusDot = document.getElementById("status-dot");
 const elStatusTitle = document.getElementById("status-title");
 const elStatusDetail = document.getElementById("status-detail");
+const elOnboardingGuide = document.getElementById("onboarding-guide");
+const elBtnGuidePrimary = document.getElementById("btn-guide-primary");
+const elBtnGuideSecondary = document.getElementById("btn-guide-secondary");
+const elBtnGuideSwitchPortable = document.getElementById("btn-guide-switch-portable");
 const elIncognito = document.getElementById("incognito-banner");
 const elSiteOverlayRow = document.getElementById("site-overlay-row");
 const elSiteOverlayTitle = document.getElementById("site-overlay-title");
@@ -63,6 +69,16 @@ const elShortcut = document.getElementById("shortcut-hint");
 const selectedKeys = new Set();
 /** @type {Record<string, any> | null} */
 let currentState = null;
+/** @type {ReturnType<typeof diagnoseHostStatus> | null} */
+let currentDiagnosis = null;
+/** @type {boolean | undefined} Windows 便携版首次注册引导与常规安装包视图手动切换覆盖 */
+let portableGuideOverride = undefined;
+/** @type {(() => void) | null} */
+let guidePrimaryHandler = null;
+/** @type {(() => void) | null} */
+let guideSecondaryHandler = null;
+/** @type {(() => void) | null} */
+let guideSwitchHandler = null;
 let cookieSitesExpanded = false;
 
 function initStaticText() {
@@ -106,6 +122,54 @@ function getDownloadableItems(state) {
   return items.filter(isItemSelectable);
 }
 
+function isHostReady(state) {
+  return Boolean(
+    currentDiagnosis?.state === "ready" &&
+      state?.host?.appRunning &&
+      state?.host?.compatible !== false,
+  );
+}
+
+function platformDisplayName(platformOs) {
+  if (platformOs === "mac") return msg("platformMac");
+  if (platformOs === "win") return msg("platformWin");
+  return msg("platformLinux");
+}
+
+async function openOfficialGuideUrl(targetUrl) {
+  if (!targetUrl) return;
+  try {
+    const res = await sendBg({ type: "popup_open_official_url", url: targetUrl });
+    if (!res?.ok) {
+      showFeedback(msg("sendFailed", [res?.message || "unknown"]));
+    }
+  } catch (err) {
+    showFeedback(msg("sendFailed", [err instanceof Error ? err.message : String(err)]));
+  }
+}
+
+function configureGuideButtons({
+  visible = false,
+  primaryLabel = "",
+  onPrimary = null,
+  secondaryLabel = "",
+  onSecondary = null,
+  switchLabel = "",
+  onSwitch = null,
+} = {}) {
+  guidePrimaryHandler = onPrimary;
+  guideSecondaryHandler = onSecondary;
+  guideSwitchHandler = onSwitch;
+
+  elOnboardingGuide.classList.toggle("hidden", !visible);
+  elBtnGuidePrimary.textContent = primaryLabel;
+  elBtnGuidePrimary.classList.toggle("hidden", !visible || !primaryLabel);
+  elBtnGuideSecondary.textContent = secondaryLabel;
+  elBtnGuideSecondary.classList.toggle("hidden", !visible || !secondaryLabel);
+  elBtnGuideSwitchPortable.textContent = switchLabel;
+  elBtnGuideSwitchPortable.classList.toggle("hidden", !visible || !switchLabel);
+}
+
 function syncBatchBar() {
   const downloadable = getDownloadableItems(currentState);
   const totalDownloadable = downloadable.length;
@@ -119,37 +183,156 @@ function syncBatchBar() {
       count += 1;
     }
   }
-  elBtnChooseVideo.classList.toggle("hidden", !currentState.host?.chooseVideo ||
-    currentState.drmDetected || !downloadable.some(canChooseVideo));
-  elBtnChooseVideo.disabled = !count || !currentState.host?.appRunning ||
+  const hostReady = isHostReady(currentState);
+  elBtnChooseVideo.classList.toggle(
+    "hidden",
+    !currentState.host?.chooseVideo || currentState.drmDetected || !downloadable.some(canChooseVideo),
+  );
+  elBtnChooseVideo.disabled =
+    !count ||
+    !hostReady ||
     downloadable.some((item) => selectedKeys.has(item.key) && !canChooseVideo(item));
   elChkSelectAll.checked = count > 0 && count === totalDownloadable;
   elChkSelectAll.indeterminate = count > 0 && count < totalDownloadable;
   elSelectedCount.textContent = msg("selectedCount", [String(count)]);
-  const urlCount = new Set(downloadable.filter((item) => selectedKeys.has(item.key)).map((item) => item.url)).size;
+  const urlCount = new Set(
+    downloadable.filter((item) => selectedKeys.has(item.key)).map((item) => item.url),
+  ).size;
   elBtnDownloadSelected.textContent = msg("btnDownloadSelected", [String(urlCount)]);
-  elBtnDownloadSelected.disabled = count === 0 || !currentState?.host?.appRunning;
+  elBtnDownloadSelected.disabled = count === 0 || !hostReady;
 }
 
 function renderStatus(state) {
   const host = state.host || {};
+  const uiLanguage =
+    api.i18n?.getUILanguage?.() ||
+    (typeof navigator !== "undefined" ? navigator.language : "") ||
+    "en";
+  const diag = diagnoseHostStatus({
+    host,
+    extensionVersion: state.extensionVersion,
+    platformOs: state.platformOs,
+    browser: state.browser,
+    uiLanguage,
+    portableMode: portableGuideOverride,
+  });
+  currentDiagnosis = diag;
+  elStatusCard.dataset.onboardingState = diag.state;
+  elStatusCard.dataset.outdatedSide = diag.outdatedSide || "";
   elStatusDot.className = "dot";
-  if (host.appRunning) {
+
+  if (diag.state === "ready") {
+    portableGuideOverride = undefined;
     elStatusDot.classList.add("ok");
     elStatusTitle.textContent = msg("statusConnected");
     const takeoverLabel = host.rules?.autoTakeover ? msg("takeoverOn") : msg("takeoverOff");
     elStatusDetail.textContent = msg("statusConnectedDetail", [takeoverLabel]);
     elSettings.disabled = false;
-  } else if (host.reachable) {
+    configureGuideButtons({ visible: false });
+  } else if (diag.state === "app_not_running") {
     elStatusDot.classList.add("warn");
-    elStatusTitle.textContent = msg("statusNotRunning");
+    elStatusTitle.textContent = diag.hostVersion
+      ? msg("statusNotRunningWithVer", [diag.hostVersion])
+      : msg("statusNotRunning");
     elStatusDetail.textContent = msg("statusNotRunningDetail");
     elSettings.disabled = true;
+    configureGuideButtons({
+      visible: true,
+      primaryLabel: msg("btnRecheckRunning"),
+      onPrimary: () => {
+        void refresh();
+      },
+    });
+  } else if (diag.state === "windows_portable_unregistered") {
+    elStatusDot.classList.add("warn");
+    elStatusTitle.textContent = msg("statusWinPortableTitle");
+    elStatusDetail.textContent = msg("statusWinPortableDetail");
+    elSettings.disabled = true;
+    configureGuideButtons({
+      visible: true,
+      primaryLabel: msg("btnPortableRegisteredRecheck"),
+      onPrimary: () => {
+        void refresh();
+      },
+      secondaryLabel: msg("btnOpenDownloadPage"),
+      onSecondary: () => {
+        void openOfficialGuideUrl(diag.downloadPageUrl);
+      },
+      switchLabel: diag.canSwitchPortableGuide ? msg("btnSwitchBackToInstallGuide") : "",
+      onSwitch: diag.canSwitchPortableGuide
+        ? () => {
+            portableGuideOverride = false;
+            if (currentState) {
+              renderStatus(currentState);
+              renderMedia(currentState);
+            }
+          }
+        : null,
+    });
+  } else if (diag.state === "version_outdated") {
+    elStatusDot.classList.add("danger");
+    elSettings.disabled = true;
+    if (diag.outdatedSide === "extension") {
+      elStatusTitle.textContent = msg("statusExtOutdatedTitle");
+      elStatusDetail.textContent = msg("statusExtOutdatedDetail", [
+        diag.currentVersion,
+        diag.requiredVersion,
+      ]);
+      configureGuideButtons({
+        visible: true,
+        primaryLabel: msg("btnUpdateExtension"),
+        onPrimary: () => {
+          void openOfficialGuideUrl(diag.primaryUrl);
+        },
+        secondaryLabel: msg("btnRecheckConnection"),
+        onSecondary: () => {
+          void refresh();
+        },
+      });
+    } else {
+      elStatusTitle.textContent = msg("statusHostOutdatedTitle");
+      elStatusDetail.textContent = msg("statusHostOutdatedDetail", [
+        diag.currentVersion,
+        diag.requiredVersion,
+      ]);
+      configureGuideButtons({
+        visible: true,
+        primaryLabel: msg("btnUpdateDesktopApp"),
+        onPrimary: () => {
+          void openOfficialGuideUrl(diag.primaryUrl);
+        },
+        secondaryLabel: msg("btnRecheckConnection"),
+        onSecondary: () => {
+          void refresh();
+        },
+      });
+    }
   } else {
     elStatusDot.classList.add("warn");
-    elStatusTitle.textContent = msg("statusDisconnected");
-    elStatusDetail.textContent = [msg("statusDisconnectedDetail"), host.lastError].filter(Boolean).join(" ");
+    elStatusTitle.textContent = msg("statusNotInstalled");
+    elStatusDetail.textContent = msg("statusNotInstalledDetail");
     elSettings.disabled = true;
+    configureGuideButtons({
+      visible: true,
+      primaryLabel: msg("btnDownloadAppForOs", [platformDisplayName(diag.platformOs)]),
+      onPrimary: () => {
+        void openOfficialGuideUrl(diag.directInstallerUrl);
+      },
+      secondaryLabel: msg("btnOpenDownloadPage"),
+      onSecondary: () => {
+        void openOfficialGuideUrl(diag.downloadPageUrl);
+      },
+      switchLabel: diag.canSwitchPortableGuide ? msg("btnSwitchToPortableGuide") : "",
+      onSwitch: diag.canSwitchPortableGuide
+        ? () => {
+            portableGuideOverride = true;
+            if (currentState) {
+              renderStatus(currentState);
+              renderMedia(currentState);
+            }
+          }
+        : null,
+    });
   }
   const incognito = Boolean(state.tab?.incognito);
   elIncognito.classList.toggle("hidden", !incognito);
@@ -191,11 +374,7 @@ function renderCookieAuthorization(state) {
 
   const showCurrentToggle = !incognito && Boolean(currentAuthKey);
   const showManageList = !incognito && authorizedSites.length > 0;
-  if (!showCurrentToggle && !showManageList) {
-    elSiteCookieRow.classList.add("hidden");
-    return;
-  }
-  elSiteCookieRow.classList.remove("hidden");
+  elSiteCookieRow.classList.toggle("hidden", !showCurrentToggle && !showManageList);
 
   if (showCurrentToggle) {
     elSiteCookieCurrentWrap.classList.remove("hidden");
@@ -351,7 +530,7 @@ function renderMedia(state) {
     btn.type = "button";
     btn.className = selectable ? "btn btn-primary" : "btn btn-secondary";
     btn.textContent = item.status === "drm" || item.drm ? "DRM" : msg("btnDownload");
-    btn.disabled = !selectable || !state.host?.appRunning;
+    btn.disabled = !selectable || !isHostReady(state);
     if (item.status === "drm" || item.drm) {
       btn.title = msg("drmHint");
     }
@@ -567,6 +746,24 @@ elBtnCookieOnce.addEventListener("click", () => {
 });
 elBtnCookieAllow.addEventListener("click", () => {
   void respondCookiePrompt("allow_remember");
+});
+
+elBtnGuidePrimary.addEventListener("click", () => {
+  if (guidePrimaryHandler) {
+    guidePrimaryHandler();
+  }
+});
+
+elBtnGuideSecondary.addEventListener("click", () => {
+  if (guideSecondaryHandler) {
+    guideSecondaryHandler();
+  }
+});
+
+elBtnGuideSwitchPortable.addEventListener("click", () => {
+  if (guideSwitchHandler) {
+    guideSwitchHandler();
+  }
 });
 
 elRefresh.addEventListener("click", () => {

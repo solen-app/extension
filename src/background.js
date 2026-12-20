@@ -21,6 +21,7 @@ import {
   MAX_PENDING_COOKIE_REQUESTS,
   MAX_TAB_MANIFEST_CACHE_BYTES,
   METHOD_CACHE_TTL_MS,
+  MIN_HOST_VERSION,
   STORAGE_KEY_COOKIE_AUTHORIZED_SITES,
   STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
   STORAGE_KEY_OVERLAY_ENABLED_HOSTS,
@@ -64,6 +65,11 @@ import {
   isOverlayDisabledForHost,
 } from "./shared/overlay.js";
 import {
+  diagnoseHostStatus,
+  isOfficialGuideUrl,
+  normalizePlatformOs,
+} from "./shared/onboarding.js";
+import {
   extractHttpHost,
   isPrivateCookieStore,
   DownloadRequests,
@@ -76,7 +82,30 @@ const bridge = new NativeBridgeClient({
 });
 
 let appRunning = false;
+let hostCompatible = false;
 let hostCapabilities = negotiateHostCapabilities(null);
+let cachedPlatformOs = "";
+
+async function detectPlatformOs() {
+  if (cachedPlatformOs) {
+    return cachedPlatformOs;
+  }
+  if (api.runtime?.getPlatformInfo) {
+    try {
+      const info = await promisify(api.runtime.getPlatformInfo.bind(api.runtime));
+      if (info?.os) {
+        cachedPlatformOs = normalizePlatformOs(info.os);
+        return cachedPlatformOs;
+      }
+    } catch {
+      // 回退 navigator 探测
+    }
+  }
+  const navHint =
+    typeof navigator !== "undefined" ? navigator.platform || navigator.userAgent || "" : "";
+  cachedPlatformOs = normalizePlatformOs(navHint);
+  return cachedPlatformOs;
+}
 
 /** 普通窗口持久化的禁用与在默认静默站点手动开启的视频悬浮按钮站点列表 */
 let persistedDisabledOverlayHosts = [];
@@ -692,31 +721,59 @@ async function processHostCookieRequests(rawRequests) {
 async function syncHostAndRules() {
   try {
     const reply = await bridge.request("hello", {}, 3000);
-    if (reply.ok !== true || (reply.appRunning !== false &&
-        (reply.appRunning !== true || reply.connected !== true || !validRules(reply.rules)))) {
+    const explicitOutdated =
+      reply?.code === "extension-outdated" || reply?.code === "host-outdated";
+    if (
+      !explicitOutdated &&
+      (reply.ok !== true ||
+        (reply.appRunning !== false &&
+          (reply.appRunning !== true || reply.connected !== true || !validRules(reply.rules))))
+    ) {
       throw new Error(reply.message || i18nMsg("errRequestFailed", "Invalid host reply"));
     }
-    appRunning = reply.appRunning;
+    const rawHostState = {
+      reachable: true,
+      appRunning: Boolean(reply.appRunning),
+      hostVersion: reply.hostVersion,
+      minExtensionVersion: reply.minExtensionVersion,
+      code: reply.code,
+    };
+    const diag = diagnoseHostStatus({
+      host: rawHostState,
+      extensionVersion: EXTENSION_VERSION,
+      minHostVersion: MIN_HOST_VERSION,
+    });
+    const compatible = diag.state !== "version_outdated";
+    hostCompatible = compatible;
+    appRunning = Boolean(reply.appRunning && hostCompatible);
     hostCapabilities = appRunning ? negotiateHostCapabilities(reply) : negotiateHostCapabilities(null);
     if (appRunning && hostCapabilities.siteCookies && Array.isArray(reply.cookieRequests)) {
       void processHostCookieRequests(reply.cookieRequests);
     }
     return {
       reachable: true,
-      appRunning,
+      appRunning: Boolean(reply.appRunning),
+      compatible,
+      code: reply.code,
       hostVersion: reply.hostVersion,
       minExtensionVersion: reply.minExtensionVersion,
       protocolVersion: hostCapabilities.protocolVersion,
       capabilities: hostCapabilities.capabilities,
-      rules: reply.rules,
+      rules: compatible ? reply.rules : null,
       chooseVideo: hostCapabilities.chooseVideo,
       siteCookies: hostCapabilities.siteCookies,
       streamManifest: hostCapabilities.streamManifest,
     };
   } catch (err) {
+    hostCompatible = false;
     appRunning = false;
     hostCapabilities = negotiateHostCapabilities(null);
-    return { reachable: false, appRunning, lastError: err instanceof Error ? err.message : String(err) };
+    return {
+      reachable: false,
+      appRunning: false,
+      compatible: false,
+      lastError: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -1214,7 +1271,7 @@ async function sendSingleDownload(
   const payload = attachManifestWithinBudget(basePayload, streamManifest, MAX_BATCH_FRAME_BYTES);
   const reply = await bridge.request("download", payload, 6000);
   if (typeof reply.appRunning === "boolean") {
-    appRunning = reply.appRunning;
+    appRunning = Boolean(reply.appRunning && hostCompatible);
   }
   return reply;
 }
@@ -1251,7 +1308,7 @@ async function submitBatchDownload({ pageUrl, pageTitle, incognito, items }) {
   }
   const reply = await bridge.request("download_batch", payload, 10_000);
   if (typeof reply.appRunning === "boolean") {
-    appRunning = reply.appRunning;
+    appRunning = Boolean(reply.appRunning && hostCompatible);
   }
   return reply;
 }
@@ -1461,7 +1518,7 @@ async function evaluateAndTakeoverDownload(item) {
       fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : request.sizeBytes,
       method: "GET",
       hosts,
-      appRunning: host.appRunning,
+      appRunning: Boolean(host.appRunning && host.compatible !== false),
       rules: host.rules,
     });
 
@@ -1975,14 +2032,21 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // 来自内容脚本或弹窗：切换当前站点视频悬浮按钮开关（无痕窗口绝不写入 storage.local）
+  // 来自内容脚本（仅允许关闭当前站点）或弹窗（可开启/关闭目标标签页站点）：切换视频悬浮按钮开关
   if (msg.type === "overlay_set_site_enabled") {
     void (async () => {
+      const popupBaseUrl = api.runtime.getURL("popup/popup.html");
+      const senderCleanUrl = typeof sender.url === "string" ? sender.url.split(/[?#]/)[0] : "";
+      const isPopupCaller = sender.id === api.runtime.id && senderCleanUrl === popupBaseUrl;
       let host = "";
       // 默认按最保守无痕态兜底：除非明确解析到非无痕目标标签页，否则绝不允许写入 storage.local
       let incognito = true;
-      if (sender.tab && typeof sender.tab.id === "number") {
-        host = extractHttpHost(sender.tab.url || msg.pageUrl || "");
+      if (!isPopupCaller) {
+        if (!sender.tab || typeof sender.tab.id !== "number" || Boolean(msg.enabled) !== false) {
+          sendResponse({ ok: false, code: "invalid-caller" });
+          return;
+        }
+        host = extractHttpHost(sender.tab.url || sender.url || "");
         incognito = Boolean(sender.tab.incognito);
       } else {
         let targetTab = null;
@@ -1996,7 +2060,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!targetTab) {
           targetTab = await getActiveTabSafe();
         }
-        if (targetTab && targetTab.url) {
+        if (targetTab && targetTab.url && extractHttpHost(targetTab.url)) {
           host = extractHttpHost(targetTab.url);
           incognito = Boolean(targetTab.incognito || msg.incognito);
         } else {
@@ -2210,6 +2274,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     "popup_download_media_batch",
     "popup_state",
     "popup_open_settings",
+    "popup_open_official_url",
     "popup_cookie_set_site",
     "popup_cookie_revoke_all",
     "popup_cookie_respond_request",
@@ -2233,8 +2298,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "popup_state") {
     void (async () => {
       await Promise.all([ensureOverlayPrefsLoaded(), ensureCookieAuthLoaded()]);
-      const state = await syncHostAndRules();
-      const tab = await getActiveTabSafe();
+      const [state, platformOs, tab] = await Promise.all([
+        syncHostAndRules(),
+        detectPlatformOs(),
+        getActiveTabSafe(),
+      ]);
       const tabId = tab?.id ?? -1;
       const bucket = tabMedia.get(tabId);
       const items = bucket
@@ -2252,6 +2320,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ok: true,
         extensionVersion: EXTENSION_VERSION,
         browser: bridge.browser,
+        platformOs,
         host: state,
         tab: tab
           ? {
@@ -2576,6 +2645,26 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           accepted: false,
           message: err instanceof Error ? err.message : String(err),
         });
+      }
+    })();
+    return true;
+  }
+
+  // 来自弹窗：打开官方白名单下载或扩展升级页面
+  if (msg.type === "popup_open_official_url") {
+    void (async () => {
+      const targetUrl = typeof msg.url === "string" ? msg.url.trim() : "";
+      if (!isOfficialGuideUrl(targetUrl)) {
+        sendResponse({ ok: false, code: "invalid-guide-url", message: "Blocked non-official URL" });
+        return;
+      }
+      try {
+        if (api.tabs?.create) {
+          await promisify(api.tabs.create.bind(api.tabs), { url: targetUrl });
+        }
+        sendResponse({ ok: true, url: targetUrl });
+      } catch (err) {
+        sendResponse({ ok: false, message: err instanceof Error ? err.message : String(err) });
       }
     })();
     return true;
