@@ -157,7 +157,11 @@ function renderStatus(state) {
   const siteHost = state.tab?.host || "";
   if (siteHost) {
     elSiteOverlayRow.classList.remove("hidden");
-    elSiteOverlayHost.textContent = siteHost;
+    const silentNote =
+      state.overlayDefaultSilent && !state.overlayEnabled
+        ? ` · ${msg("overlayDefaultSilentHint")}`
+        : "";
+    elSiteOverlayHost.textContent = `${siteHost}${silentNote}`;
     elChkSiteOverlay.checked = Boolean(state.overlayEnabled);
     elSiteOverlayIncognito.classList.toggle("hidden", !incognito);
   } else {

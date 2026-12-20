@@ -8,10 +8,12 @@ export const NATIVE_PROTOCOL_VERSION = 2;
 export const CAPABILITY_CHOOSE_VIDEO = "choose_video";
 export const CAPABILITY_SITE_COOKIES = "site_cookies";
 export const CAPABILITY_STREAM_MANIFEST = "stream_manifest";
+export const CAPABILITY_PREFERRED_QUALITY = "preferred_quality";
 export const EXTENSION_CAPABILITIES = Object.freeze([
   CAPABILITY_CHOOSE_VIDEO,
   CAPABILITY_SITE_COOKIES,
   CAPABILITY_STREAM_MANIFEST,
+  CAPABILITY_PREFERRED_QUALITY,
 ]);
 
 export const CONTEXT_MENU_DOWNLOAD_ID = "solen-download-single";
@@ -20,8 +22,9 @@ export const CONTEXT_MENU_DOWNLOAD_ALL_ID = "solen-download-all-links";
 // 与宿主 crates/app/src/intake.rs 的 MAX_LINES 保持一致
 export const MAX_BATCH_ITEMS = 2000;
 
-// 普通窗口持久化「已关闭视频悬浮按钮的站点」键名（无痕/私密窗口严禁写入 storage.local）
+// 普通窗口持久化「已关闭视频悬浮按钮的站点」与「在默认静默站点手动开启的站点」键名（无痕/私密窗口严禁写入 storage.local）
 export const STORAGE_KEY_OVERLAY_DISABLED_HOSTS = "solenOverlayDisabledHosts";
+export const STORAGE_KEY_OVERLAY_ENABLED_HOSTS = "solenOverlayEnabledHosts";
 
 // 普通窗口持久化「已授权向桌面端提供登录态 Cookie 的站点」键名（无痕/私密窗口严禁读写）
 export const STORAGE_KEY_COOKIE_AUTHORIZED_SITES = "solenAuthorizedCookieSites";

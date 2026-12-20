@@ -75,6 +75,7 @@ import {{
 }} from "{rules_url}";
 import {{
   classifyMediaResource,
+  collapseSubordinateMediaItems,
   inspectHlsManifest,
   inspectDashManifest,
   resolveSupportStatus,
@@ -97,8 +98,11 @@ import {{
 import {{
   shouldAttachVideoOverlay,
   computeVideoOverlayPosition,
+  isDefaultSilentOverlayHost,
+  resolveOverlaySitePolicy,
   isOverlayDisabledForHost,
   applyOverlaySiteToggle,
+  buildOverlayQualityOptions,
   selectOverlayMediaForVideo,
 }} from "{overlay_url}";
 import {{
@@ -508,6 +512,157 @@ assert.equal(
   shouldAttachVideoOverlay({{ width: 640, height: 360, visible: true, opacity: 1, inFullscreen: true }}),
   false,
 );
+assert.equal(
+  shouldAttachVideoOverlay({{
+    width: 640,
+    height: 360,
+    visible: true,
+    opacity: 1,
+    inFullscreen: false,
+    inPictureInPicture: true,
+  }}),
+  false,
+);
+
+// 在线会议、协同文档、云桌面、网页邮箱与在线剪辑域名默认静默，且支持弹窗手动开启
+for (const silentHost of [
+  "meet.google.com",
+  "us06web.zoom.us",
+  "teams.microsoft.com",
+  "docs.google.com",
+  "app.notion.so",
+  "www.figma.com",
+  "github.dev",
+  "mail.google.com",
+  "app.clipchamp.com",
+  "www.capcut.com",
+]) {{
+  assert.equal(isDefaultSilentOverlayHost(silentHost), true);
+  assert.equal(isOverlayDisabledForHost(silentHost, [], {{}}, []), true);
+}}
+assert.equal(isDefaultSilentOverlayHost("www.youtube.com"), false);
+assert.equal(isOverlayDisabledForHost("www.youtube.com", [], {{}}, []), false);
+
+// 普通窗口在默认静默站点手动开启 -> 写入 persistedEnabledHosts，再次关闭 -> 恢复默认静默空集
+const enableSilent = applyOverlaySiteToggle({{
+  host: "meet.google.com",
+  enabled: true,
+  incognito: false,
+  persistedDisabledHosts: [],
+  persistedEnabledHosts: [],
+  sessionOverrides: {{}},
+}});
+assert.equal(enableSilent.shouldPersist, true);
+assert.deepEqual(enableSilent.persistedEnabledHosts, ["meet.google.com"]);
+assert.deepEqual(enableSilent.persistedDisabledHosts, []);
+assert.equal(
+  resolveOverlaySitePolicy("meet.google.com", enableSilent).enabled,
+  true,
+);
+
+const reDisableSilent = applyOverlaySiteToggle({{
+  host: "meet.google.com",
+  enabled: false,
+  incognito: false,
+  persistedDisabledHosts: enableSilent.persistedDisabledHosts,
+  persistedEnabledHosts: enableSilent.persistedEnabledHosts,
+  sessionOverrides: {{}},
+}});
+assert.deepEqual(reDisableSilent.persistedEnabledHosts, []);
+assert.equal(resolveOverlaySitePolicy("meet.google.com", reDisableSilent).enabled, false);
+
+// 无痕窗口在默认静默站点手动开启：绝不写入任何持久化列表
+const incogEnableSilent = applyOverlaySiteToggle({{
+  host: "docs.google.com",
+  enabled: true,
+  incognito: true,
+  persistedDisabledHosts: [],
+  persistedEnabledHosts: [],
+  sessionOverrides: {{}},
+}});
+assert.equal(incogEnableSilent.shouldPersist, false);
+assert.deepEqual(incogEnableSilent.persistedEnabledHosts, []);
+assert.equal(resolveOverlaySitePolicy("docs.google.com", incogEnableSilent).enabled, true);
+
+// HLS / DASH 多档清晰度变体解析与直选选项生成（区分合流直下子流 vs 分离音轨保留主清单）
+const muxedHls = inspectHlsManifest(
+  `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+720p/prog.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1920x1080
+1080p/prog.m3u8`,
+  "https://vod.example.com/course/master.m3u8",
+);
+assert.equal(muxedHls.hasDetachedAudio, false);
+assert.deepEqual(
+  muxedHls.variants.map((v) => [v.quality, v.url]),
+  [
+    ["1080p", "https://vod.example.com/course/1080p/prog.m3u8"],
+    ["720p", "https://vod.example.com/course/720p/prog.m3u8"],
+  ],
+);
+
+const detachedAudioHls = inspectHlsManifest(
+  `#EXTM3U
+#EXT-X-MEDIA:GROUP-ID="aud",NAME="English",URI="audio/en.m3u8",TYPE=AUDIO
+#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1920x1080,AUDIO="aud"
+1080p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO="aud"
+720p/video.m3u8`,
+  "https://vod.example.com/movie/master.m3u8",
+);
+assert.equal(detachedAudioHls.hasDetachedAudio, true);
+assert.equal(detachedAudioHls.variants[0].url, null);
+// 播放器随后拉取的无声纯视频子流与纯音频子流均被主清单 childUrls 折叠去重
+const collapsedItems = collapseSubordinateMediaItems([
+  {{
+    url: "https://vod.example.com/movie/master.m3u8",
+    frameId: 0,
+    format: "HLS",
+    filename: "master.m3u8",
+    status: "supported",
+    downloadable: true,
+    drm: false,
+    variants: detachedAudioHls.variants,
+    childUrls: detachedAudioHls.childUrls,
+  }},
+  {{
+    url: "https://vod.example.com/movie/1080p/video.m3u8",
+    frameId: 0,
+    format: "HLS",
+    filename: "video.m3u8",
+    status: "supported",
+    downloadable: true,
+    drm: false,
+  }},
+  {{
+    url: "https://vod.example.com/movie/audio/en.m3u8",
+    frameId: 0,
+    format: "HLS",
+    filename: "en.m3u8",
+    status: "supported",
+    downloadable: true,
+    drm: false,
+  }},
+]);
+assert.equal(collapsedItems.length, 1);
+assert.equal(collapsedItems[0].url, "https://vod.example.com/movie/master.m3u8");
+
+// 旧宿主不支持 preferred_quality 时，分离音轨 HLS 不展开虚假直选，折叠为单条主清单
+const legacyDetachedOpts = buildOverlayQualityOptions(collapsedItems, {{
+  allowMasterQualityHint: false,
+}});
+assert.equal(legacyDetachedOpts.length, 1);
+assert.equal(legacyDetachedOpts[0].url, "https://vod.example.com/movie/master.m3u8");
+
+// 新宿主支持 preferred_quality 时，正常展开多档画质选项并提交主清单 + preferredQuality
+const detachedOpts = buildOverlayQualityOptions(collapsedItems, {{
+  allowMasterQualityHint: true,
+}});
+assert.equal(detachedOpts.length, 2);
+assert.equal(detachedOpts[0].url, "https://vod.example.com/movie/master.m3u8");
+assert.equal(detachedOpts[0].preferredQuality, "1080p");
+assert.equal(detachedOpts[1].preferredQuality, "720p");
 // 视频滚出顶部只剩底部控制栏露出或刚进入底部时，严禁遮挡原生控制栏或漂移出视频外
 assert.equal(
   computeVideoOverlayPosition(
@@ -551,6 +706,24 @@ assert.equal(
 assert.equal(
   isOverlayDisabledForHost("secret.private.test", incognitoOff.persistedDisabledHosts, {{}}),
   false,
+);
+
+// 普通窗口切换同一域名绝不清除无痕会话的 sessionOverrides
+const normalToggleKeepIncog = applyOverlaySiteToggle({{
+  host: "secret.private.test",
+  enabled: true,
+  incognito: false,
+  persistedDisabledHosts: ["secret.private.test"],
+  sessionOverrides: incognitoOff.sessionOverrides,
+}});
+assert.equal(normalToggleKeepIncog.sessionOverrides["secret.private.test"], true);
+assert.equal(
+  isOverlayDisabledForHost(
+    "secret.private.test",
+    normalToggleKeepIncog.persistedDisabledHosts,
+    normalToggleKeepIncog.sessionOverrides,
+  ),
+  true,
 );
 
 // 普通窗口关闭与重新开启站点：正常写入持久化列表
