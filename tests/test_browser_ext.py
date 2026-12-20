@@ -227,6 +227,7 @@ for (const bypass of [true, false]) {{
   const matched = slow.match({{ ...item, finalUrl: next.url }}, 6001);
   assert.equal(matched.origin.altBypass, bypass);
   assert.equal(matched.cookieStoreId, "firefox-container-1");
+  assert.equal(matched.sawHttps, true);
   assert.equal(shouldAutoTakeover({{ ...download, rules: baseRules, hosts: matched.hosts }}).reason, "site-excluded");
 }}
 
@@ -608,8 +609,32 @@ assert.equal(extractRegistrableSite("co.uk"), "");
 assert.equal(extractRegistrableSite("github.io"), "");
 assert.equal(extractRegistrableSite("s3.amazonaws.com"), "");
 assert.equal(extractRegistrableSite("s3.us-east-1.amazonaws.com"), "");
+assert.equal(extractRegistrableSite("s3-us-west-2.amazonaws.com"), "");
+assert.equal(extractRegistrableSite("s3.dualstack.us-east-1.amazonaws.com"), "");
+assert.equal(extractRegistrableSite("r2.dev"), "");
+assert.equal(extractRegistrableSite("lambda-url.us-east-1.on.aws"), "");
+assert.equal(extractRegistrableSite("us-east-1.elasticbeanstalk.com"), "");
 assert.equal(extractRegistrableSite("bucket-a.s3.amazonaws.com"), "bucket-a.s3.amazonaws.com");
 assert.equal(extractRegistrableSite("bucket-b.s3.us-east-1.amazonaws.com"), "bucket-b.s3.us-east-1.amazonaws.com");
+assert.equal(
+  extractRegistrableSite("bucket-alice.s3-us-west-2.amazonaws.com"),
+  "bucket-alice.s3-us-west-2.amazonaws.com",
+);
+assert.equal(
+  extractRegistrableSite("bucket-alice.s3.dualstack.us-east-1.amazonaws.com"),
+  "bucket-alice.s3.dualstack.us-east-1.amazonaws.com",
+);
+assert.equal(
+  isSameSiteForCookies(
+    "https://bucket-alice.s3-us-west-2.amazonaws.com/list",
+    "https://bucket-bob.s3-us-west-2.amazonaws.com/a.zip",
+  ),
+  false,
+);
+assert.equal(
+  isSameSiteForCookies("https://pub-a.r2.dev/list", "https://pub-b.r2.dev/v.mp4"),
+  false,
+);
 assert.equal(
   isSameSiteForCookies("https://bucket-a.s3.amazonaws.com/list", "https://bucket-b.s3.amazonaws.com/a.zip"),
   false,
@@ -991,14 +1016,18 @@ function callBg(msg, sender = {{ id: EXT_ID, url: POPUP_URL }}) {{
 await import("{bg_url}");
 await new Promise((r) => setTimeout(r, 40));
 
-// A. 旧宿主 (0.7.5) 模式：嗅探 HLS 并验证 choose_video 绝不附加 streamManifest（兼容 deny_unknown_fields）
+// A. 旧宿主 (0.7.5) 模式：验证 choose_video 遵守 videos.rs 白名单且排除 Range/X-*
 onBeforeSendHeadersHandler({{
   requestId: "r1",
   tabId: 10,
   frameId: 0,
   method: "GET",
   url: "https://www.example.com/live/master.m3u8?token=once",
-  requestHeaders: [{{ name: "X-Playback-Token", value: "tok-123" }}],
+  requestHeaders: [
+    {{ name: "Authorization", value: "Bearer play-tok" }},
+    {{ name: "Range", value: "bytes=0-" }},
+    {{ name: "X-Playback-Token", value: "tok-123" }},
+  ],
 }});
 onHeadersReceivedHandler({{
   requestId: "r1",
@@ -1031,8 +1060,111 @@ assert.deepEqual(
   ["downloadable", "drm", "frameId", "headers", "label", "url"],
 );
 assert.equal(
-  legacyChooseMsg.items[0].headers.some(([k, v]) => k === "X-Playback-Token" && v === "tok-123"),
+  legacyChooseMsg.items[0].headers.every(([k]) =>
+    ["user-agent", "referer", "cookie"].includes(k.toLowerCase()),
+  ),
   true,
+);
+
+// 单条 download 保留同源 HTTPS Authorization，但严禁混入 Range 或非隔离 X-* 头
+hostSentMessages.length = 0;
+await callBg({{
+  type: "popup_download_media",
+  key: legacyState.media[0].key,
+  tabId: 10,
+  pageUrl: activeTab.url,
+}});
+const singleDlMsg = hostSentMessages.find((m) => m.type === "download");
+assert.equal(
+  singleDlMsg.headers.some(([k, v]) => k === "Authorization" && v === "Bearer play-tok"),
+  true,
+);
+assert.equal(
+  singleDlMsg.headers.some(([k]) => ["range", "x-playback-token"].includes(k.toLowerCase())),
+  false,
+);
+
+// 跨源 302 重定向不得将首跳 Authorization 带入目标流，且 302 跳自身不入媒体列表
+onBeforeSendHeadersHandler({{
+  requestId: "r-redir",
+  tabId: 10,
+  frameId: 0,
+  method: "GET",
+  url: "https://www.example.com/api/redir.m3u8",
+  requestHeaders: [{{ name: "Authorization", value: "Bearer secret-origin" }}],
+}});
+onHeadersReceivedHandler({{
+  requestId: "r-redir",
+  tabId: 10,
+  frameId: 0,
+  method: "GET",
+  statusCode: 302,
+  url: "https://www.example.com/api/redir.m3u8",
+  responseHeaders: [],
+}});
+onBeforeSendHeadersHandler({{
+  requestId: "r-redir",
+  tabId: 10,
+  frameId: 0,
+  method: "GET",
+  url: "https://cdn.thirdparty.org/real.m3u8",
+  requestHeaders: [{{ name: "Authorization", value: "Bearer leaked" }}],
+}});
+onHeadersReceivedHandler({{
+  requestId: "r-redir",
+  tabId: 10,
+  frameId: 0,
+  method: "GET",
+  statusCode: 200,
+  url: "https://cdn.thirdparty.org/real.m3u8",
+  responseHeaders: [{{ name: "content-type", value: "application/vnd.apple.mpegurl" }}],
+}});
+await new Promise((r) => setTimeout(r, 60));
+const afterRedirState = await callBg({{ type: "popup_state" }});
+assert.equal(afterRedirState.media.some((m) => m.url.includes("redir.m3u8")), false);
+const redirItem = afterRedirState.media.find((m) => m.url.includes("cdn.thirdparty.org"));
+hostSentMessages.length = 0;
+await callBg({{
+  type: "popup_download_media",
+  key: redirItem.key,
+  tabId: 10,
+  pageUrl: activeTab.url,
+}});
+const redirDlMsg = hostSentMessages.find((m) => m.type === "download");
+assert.equal(
+  redirDlMsg.headers.some(([k]) => ["authorization", "cookie"].includes(k.toLowerCase())),
+  false,
+);
+
+// 跨站明文页面伪造 overlay_download_media 请求明文/跨站视频时严禁附带目标站 Cookie
+hostSentMessages.length = 0;
+await callBg(
+  {{ type: "overlay_download_media", url: "http://www.example.com/v.mp4" }},
+  {{
+    id: EXT_ID,
+    url: "http://evil.other.org/page",
+    frameId: 0,
+    tab: {{ id: 77, url: "http://evil.other.org/page", incognito: false }},
+  }},
+);
+const evilOverlayDl = hostSentMessages.find((m) => m.type === "download");
+assert.equal(evilOverlayDl.headers.some(([k]) => k.toLowerCase() === "cookie"), false);
+
+// http:// 顶层页内嵌 https:// 子框架请求 http:// 目标时，必须识别子框架降级并剥离 Cookie/Referer
+hostSentMessages.length = 0;
+await callBg(
+  {{ type: "overlay_download_media", url: "http://www.example.com/v.mp4" }},
+  {{
+    id: EXT_ID,
+    url: "https://www.example.com/embed-player",
+    frameId: 2,
+    tab: {{ id: 78, url: "http://blog.plain.org/post", incognito: false }},
+  }},
+);
+const subFrameDowngradeDl = hostSentMessages.find((m) => m.type === "download");
+assert.equal(
+  subFrameDowngradeDl.headers.some(([k]) => ["cookie", "referer"].includes(k.toLowerCase())),
+  false,
 );
 
 // B. 切换至新宿主 (0.7.6)：未授权站点绝不自动读 Cookie；恶意网页发送授权消息被拒绝

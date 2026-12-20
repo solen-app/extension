@@ -122,12 +122,14 @@ export class DownloadRequests {
     const prior = this.byId.get(requestId);
     const hosts = prior?.hosts ?? new Set();
     hosts.add(extractHttpHost(url));
+    const isHttps = String(url || "").trim().toLowerCase().startsWith("https:");
     this.byId.set(requestId, {
       hosts,
       requestId,
       origin: prior ? prior.origin : identify?.(),
       cookieStoreId: prior ? prior.cookieStoreId : cookieStoreId,
       initial: prior?.initial ?? url,
+      sawHttps: Boolean(prior?.sawHttps) || isHttps,
       started: prior?.started ?? Math.floor(timeStamp),
       sizeBytes,
       url,

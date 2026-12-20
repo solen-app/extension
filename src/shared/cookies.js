@@ -226,11 +226,11 @@ export function applyCookieSiteAuthorization({
 }) {
   const base = normalizeAuthorizedCookieSites(persistedSites);
   if (incognito) {
-    return { persistedSites: base, shouldPersist: false };
+    return { persistedSites: base, shouldPersist: false, normalizedKey: "" };
   }
   const targetCheck = normalizeAuthorizedCookieSites([authKey]);
   if (targetCheck.length === 0) {
-    return { persistedSites: base, shouldPersist: false };
+    return { persistedSites: base, shouldPersist: false, normalizedKey: "" };
   }
   const validKey = targetCheck[0];
   const next = new Set(base);
@@ -244,6 +244,7 @@ export function applyCookieSiteAuthorization({
   return {
     persistedSites: result,
     shouldPersist: changed,
+    normalizedKey: validKey,
   };
 }
 
@@ -334,7 +335,13 @@ export function cookiePathMatches(requestPath, cookiePath) {
  *
  * @param {Array<Record<string, any>>} rawCookies
  * @param {string} targetUrl
- * @param {{ sourceUrl?: string, nowMs?: number }} [options]
+ * @param {{
+ *   sourceUrl?: string,
+ *   sourceUrls?: string[],
+ *   nowMs?: number,
+ *   allowedStorePredicate?: (storeId: string) => boolean,
+ *   crossSiteMode?: "same-site" | "top-level-nav" | "subresource",
+ * }} [options]
  * @returns {{
  *   cookies: Array<{
  *     name: string,
@@ -358,11 +365,24 @@ export function filterMinimalCookiesForUrl(rawCookies, targetUrl, options = {}) 
   if (!target) {
     return empty;
   }
-  if (options.sourceUrl && isHttpsDowngrade(options.sourceUrl, targetUrl)) {
+  const allSources = [
+    ...(options.sourceUrl ? [options.sourceUrl] : []),
+    ...(Array.isArray(options.sourceUrls) ? options.sourceUrls : []),
+  ].filter(Boolean);
+  if (allSources.some((src) => isHttpsDowngrade(src, targetUrl))) {
     return empty;
   }
   const parsedUrl = new URL(targetUrl);
   const isHttps = parsedUrl.protocol === "https:";
+  const crossSiteMode = options.crossSiteMode || "same-site";
+  // 跨站请求严禁向明文 http: 目标发送任何 Cookie，防止未标 Secure 的会话凭据经跨站页面诱导明文泄漏
+  if (crossSiteMode !== "same-site" && !isHttps) {
+    return empty;
+  }
+  const storeCheck =
+    typeof options.allowedStorePredicate === "function"
+      ? options.allowedStorePredicate
+      : isNormalDefaultCookieStore;
   const nowSec = (options.nowMs ?? Date.now()) / 1000;
   const reqPath = parsedUrl.pathname || "/";
   const targetRegSite = extractRegistrableSite(target.hostname);
@@ -370,7 +390,7 @@ export function filterMinimalCookiesForUrl(rawCookies, targetUrl, options = {}) 
   const matched = [];
   for (const c of rawCookies) {
     if (!c || typeof c !== "object") continue;
-    if (c.storeId !== undefined && !isNormalDefaultCookieStore(c.storeId)) {
+    if (c.storeId !== undefined && !storeCheck(c.storeId)) {
       continue;
     }
     const name = typeof c.name === "string" ? c.name.trim() : "";
@@ -385,13 +405,28 @@ export function filterMinimalCookiesForUrl(rawCookies, targetUrl, options = {}) 
     if (name.startsWith("__Host-") && (!secure || c.hostOnly === false || (c.path && c.path !== "/"))) {
       continue;
     }
+    const sameSite = String(c.sameSite || "").toLowerCase();
+    if (crossSiteMode === "subresource") {
+      if (!isHttps || !secure || sameSite !== "no_restriction") {
+        continue;
+      }
+    } else if (crossSiteMode === "top-level-nav") {
+      if (sameSite === "strict") {
+        continue;
+      }
+    }
     if (!c.session && typeof c.expirationDate === "number" && c.expirationDate <= nowSec) {
       continue;
     }
-    if (c.partitionKey && typeof c.partitionKey === "object" && c.partitionKey.topLevelSite) {
-      const partTarget = parseCookieAuthTarget(String(c.partitionKey.topLevelSite));
-      if (partTarget && targetRegSite && extractRegistrableSite(partTarget.hostname) !== targetRegSite) {
+    if (c.partitionKey && typeof c.partitionKey === "object") {
+      if (crossSiteMode !== "same-site" && !c.partitionKey.topLevelSite) {
         continue;
+      }
+      if (c.partitionKey.topLevelSite) {
+        const partTarget = parseCookieAuthTarget(String(c.partitionKey.topLevelSite));
+        if (!partTarget || (targetRegSite && extractRegistrableSite(partTarget.hostname) !== targetRegSite)) {
+          continue;
+        }
       }
     }
     const rawDomain = normalizeHost(String(c.domain || "").replace(/^\.+/, "").replace(/^\[|\]$/g, ""));
