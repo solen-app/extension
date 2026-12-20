@@ -7,7 +7,7 @@ import { normalizeHost } from "./rules.js";
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   // 主流多段 ccTLD
   "co.uk", "org.uk", "gov.uk", "ac.uk", "net.uk", "me.uk",
-  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
   "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
   "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk",
   "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp",
@@ -19,13 +19,82 @@ const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   "com.vn", "co.id", "co.th", "com.ph", "com.ua", "com.eg",
   "com.sa", "com.ng", "co.il", "com.pl", "com.es", "com.pt",
   // 常见共享托管多租户公共后缀（PSL Private Section）
-  "github.io", "gitlab.io", "pages.dev", "workers.dev",
-  "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
-  "appspot.com", "herokuapp.com", "cloudfront.net", "amazonaws.com",
-  "azurewebsites.net", "blogspot.com", "wordpress.com", "tumblr.com",
+  "github.io", "gitlab.io", "pages.dev", "workers.dev", "r2.dev", "deno.dev",
+  "vercel.app", "vercel.sh", "netlify.app", "web.app", "firebaseapp.com",
+  "appspot.com", "herokuapp.com", "cloudfront.net", "amazonaws.com", "amplifyapp.com",
+  "azurewebsites.net", "azurestaticapps.net", "blogspot.com", "wordpress.com", "tumblr.com",
   "fly.dev", "onrender.com", "railway.app", "surge.sh",
   "itch.io", "neocities.org", "glitch.me", "replit.dev",
+  "b-cdn.net", "myshopify.com", "readthedocs.io", "huggingface.co", "hf.space",
+  "on.aws", "elasticbeanstalk.com", "supabase.co", "trycloudflare.com",
+  "ngrok-free.app", "ngrok.io", "stackblitz.io", "csb.app", "codepen.io", "jsfiddle.net",
 ]);
+
+const CLOUD_REGION_LABEL_RE = /^(?:[a-z]{2}(?:-[a-z]+)+-\d+|compute-\d+|global)$/;
+const AWS_SERVICE_LABEL_RE =
+  /^(?:s3|s3-[a-z0-9-]+|s3-website[a-z0-9-]*|elb|execute-api|cloudfront|vpce|opensearch|es|rds|iot|emr|transfer)$/;
+
+/**
+ * 计算多级云托管域名（AWS S3 点分/连字符/双栈、Lambda URL、Elastic Beanstalk 等）末尾公共后缀占用的标签段数。
+ * 返回 0 表示不命中动态多级云后缀规则。
+ *
+ * @param {string[]} parts
+ * @returns {number}
+ */
+function resolveCloudPublicSuffixLength(parts) {
+  const len = parts.length;
+  let awsBase = 0;
+  if (len >= 2 && parts[len - 2] === "amazonaws" && parts[len - 1] === "com") {
+    awsBase = 2;
+  } else if (
+    len >= 3 &&
+    parts[len - 3] === "amazonaws" &&
+    parts[len - 2] === "com" &&
+    parts[len - 1] === "cn"
+  ) {
+    awsBase = 3;
+  }
+  if (awsBase > 0) {
+    if (len === awsBase) return awsBase;
+    const svc1 = parts[len - awsBase - 1];
+    if (CLOUD_REGION_LABEL_RE.test(svc1)) {
+      const svc2 = len >= awsBase + 2 ? parts[len - awsBase - 2] : "";
+      if (svc2 === "dualstack") {
+        const svc3 = len >= awsBase + 3 ? parts[len - awsBase - 3] : "";
+        return AWS_SERVICE_LABEL_RE.test(svc3) ? awsBase + 3 : awsBase + 2;
+      }
+      if (AWS_SERVICE_LABEL_RE.test(svc2)) {
+        return awsBase + 2;
+      }
+      return awsBase + 1;
+    }
+    if (svc1 === "compute") {
+      const svc2 = len >= awsBase + 2 ? parts[len - awsBase - 2] : "";
+      return CLOUD_REGION_LABEL_RE.test(svc2) ? awsBase + 2 : awsBase + 1;
+    }
+    if (AWS_SERVICE_LABEL_RE.test(svc1)) {
+      const svc2 = len >= awsBase + 2 ? parts[len - awsBase - 2] : "";
+      return svc2 === "dualstack" ? awsBase + 2 : awsBase + 1;
+    }
+    return awsBase;
+  }
+  if (len >= 2 && parts[len - 2] === "elasticbeanstalk" && parts[len - 1] === "com") {
+    if (len >= 3 && CLOUD_REGION_LABEL_RE.test(parts[len - 3])) {
+      return 3;
+    }
+    return 2;
+  }
+  if (len >= 2 && parts[len - 2] === "on" && parts[len - 1] === "aws") {
+    if (len >= 3 && CLOUD_REGION_LABEL_RE.test(parts[len - 3])) {
+      if (len >= 4 && parts[len - 4] === "lambda-url") {
+        return 4;
+      }
+      return 3;
+    }
+    return 2;
+  }
+  return 0;
+}
 
 // Native Messaging 单帧安全上限（规范 1 MiB，预留本机 IPC 鉴权信封与 JSON 外层开销）
 export const MAX_BATCH_FRAME_BYTES = 960 * 1024;
@@ -33,8 +102,34 @@ export const MAX_BATCH_FRAME_BYTES = 960 * 1024;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
 /**
- * 提取主机名对应的可注册站点（近似 eTLD+1），用于严格同站点 Cookie 隔离判定。
- * IPv4 / IPv6 / localhost / 单段主机名原样返回（要求主机完全一致）。
+ * 判断主机名本身是否为公共后缀或不可跨子域共享的单段 TLD（不含 localhost 与 IP）。
+ *
+ * @param {string} rawHost
+ * @returns {boolean}
+ */
+export function isPublicSuffixHost(rawHost) {
+  const host = normalizeHost(rawHost);
+  if (!host || host === "localhost" || host.includes(":") || IPV4_RE.test(host)) {
+    return false;
+  }
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 1) {
+    return true;
+  }
+  const cloudSuffixLen = resolveCloudPublicSuffixLength(parts);
+  if (cloudSuffixLen > 0) {
+    return parts.length <= cloudSuffixLen;
+  }
+  if (parts.length === 2 && MULTI_PART_PUBLIC_SUFFIXES.has(host)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 提取主机名对应的可注册站点（近似 eTLD+1），用于严格同站点 Cookie 隔离与站点授权判定。
+ * - IPv4 / IPv6 / localhost 原样返回（调用方须要求主机精确一致）；
+ * - 公共后缀自身（如 `co.uk`、`github.io`、`s3-us-west-2.amazonaws.com`）或单段 TLD 返回空字符串 `""`。
  *
  * @param {string} rawHost
  * @returns {string}
@@ -48,7 +143,20 @@ export function extractRegistrableSite(rawHost) {
     return host;
   }
   const parts = host.split(".").filter(Boolean);
-  if (parts.length <= 2) {
+  if (parts.length <= 1) {
+    return "";
+  }
+  const cloudSuffixLen = resolveCloudPublicSuffixLength(parts);
+  if (cloudSuffixLen > 0) {
+    if (parts.length <= cloudSuffixLen) {
+      return "";
+    }
+    return parts.slice(-(cloudSuffixLen + 1)).join(".");
+  }
+  if (isPublicSuffixHost(host)) {
+    return "";
+  }
+  if (parts.length === 2) {
     return host;
   }
   const tail2 = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;

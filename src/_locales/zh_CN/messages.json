@@ -227,5 +227,53 @@
   "errSolenRejected": {
     "message": "Solen 拒绝了本次下载请求",
     "description": "Fallback message when Solen desktop rejects a handoff"
+  },
+  "cookieAuthToggleLabel": {
+    "message": "允许向 Solen 提供此网站的登录状态",
+    "description": "Per-site toggle to allow sharing normal-window cookies with Solen desktop"
+  },
+  "cookieAuthNormalOnlyHint": {
+    "message": "仅限普通窗口，不含私密浏览",
+    "description": "Privacy note confirming private browsing cookies are never read"
+  },
+  "cookieAuthIncognitoDisabled": {
+    "message": "私密窗口不提供站点登录状态授权",
+    "description": "Error when attempting cookie authorization in an incognito window"
+  },
+  "cookiePromptTitle": {
+    "message": "Solen 请求读取 $SITE$ 的登录状态",
+    "placeholders": {
+      "site": { "content": "$1" }
+    }
+  },
+  "cookiePromptDetail": {
+    "message": "仅传输普通浏览窗口中匹配目标地址的必要 Cookie，绝不读取私密窗口，可随时撤销。",
+    "description": "Explanation shown when desktop requests site cookies"
+  },
+  "cookieBtnDeny": {
+    "message": "拒绝",
+    "description": "Deny site cookie request"
+  },
+  "cookieBtnOnce": {
+    "message": "仅本次",
+    "description": "Allow site cookie request once without saving"
+  },
+  "cookieBtnAllowSite": {
+    "message": "允许此网站",
+    "description": "Allow and remember site cookie authorization"
+  },
+  "cookieAuthorizedCount": {
+    "message": "已授权网站（$COUNT$）",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "cookieBtnRevokeOne": {
+    "message": "撤销",
+    "description": "Revoke cookie authorization for a single site"
+  },
+  "cookieBtnRevokeAll": {
+    "message": "全部撤销",
+    "description": "Revoke all authorized cookie sites"
   }
 }

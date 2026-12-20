@@ -28,7 +28,7 @@ CONTRACT_PATH = REPO_ROOT / "contract.json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 REQUIRED_LOCALES = ("zh_CN", "zh_TW", "en")
 REQUIRED_ICONS = ("16.png", "32.png", "48.png", "128.png")
-REQUIRED_SHARED_MODULES = ("constants.js", "rules.js", "media.js", "native.js", "batch.js", "overlay.js")
+REQUIRED_SHARED_MODULES = ("constants.js", "rules.js", "media.js", "native.js", "batch.js", "overlay.js", "cookies.js")
 REQUIRED_PERMISSIONS = (
     "alarms",
     "contextMenus",
