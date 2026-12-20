@@ -892,9 +892,23 @@ def launch_extension_harness(
             context.close()
 
 
-def _wait_and_close_opened_official_tab(popup: PopupDriver, needle: str) -> str:
-    deadline = time.monotonic() + 6.0
+def _pump_playwright_loop(context: BrowserContext, delay_ms: float = 50.0) -> None:
+    if context.pages:
+        context.pages[0].wait_for_timeout(delay_ms)
+    else:
+        page = context.new_page()
+        page.wait_for_timeout(delay_ms)
+
+
+def _wait_and_close_opened_official_tab(
+    harness: ExtensionHarness,
+    popup: PopupDriver,
+    needle: str,
+) -> str:
+    deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
+        # 转动 Playwright 事件循环以派发 context.route("https://solenapp.org/**") 的 fulfill 响应
+        _pump_playwright_loop(harness.context, 50.0)
         matched: str | None = popup.evaluate(
             """async (sub) => {
                 const api = typeof browser !== "undefined" ? browser : chrome;
@@ -911,8 +925,8 @@ def _wait_and_close_opened_official_tab(popup: PopupDriver, needle: str) -> str:
             needle,
         )
         if matched:
+            _pump_playwright_loop(harness.context, 20.0)
             return matched
-        time.sleep(0.05)
     raise AssertionError(f"Expected official tab matching {needle!r} was not opened")
 
 
@@ -937,7 +951,11 @@ def test_popup_four_onboarding_states_and_ready_transition(
         assert not popup.has_class("#onboarding-guide", "hidden")
 
         popup.click("#btn-guide-primary")
-        opened_dl_url = _wait_and_close_opened_official_tab(popup, "https://solenapp.org/dl/")
+        opened_dl_url = _wait_and_close_opened_official_tab(
+            harness,
+            popup,
+            "https://solenapp.org/dl/",
+        )
         assert opened_dl_url.startswith("https://solenapp.org/dl/")
 
         # 2. 已安装但桌面端未运行 app_not_running
@@ -969,7 +987,11 @@ def test_popup_four_onboarding_states_and_ready_transition(
         assert "v0.9.0" in popup.inner_text("#status-detail")
         expected_slug = "firefox" if engine == "firefox" else "chrome"
         popup.click("#btn-guide-primary")
-        opened_ext_url = _wait_and_close_opened_official_tab(popup, f"/extensions/{expected_slug}")
+        opened_ext_url = _wait_and_close_opened_official_tab(
+            harness,
+            popup,
+            f"/extensions/{expected_slug}",
+        )
         assert opened_ext_url.startswith("https://solenapp.org/")
 
         # 4. 宿主进程异常退出（crash_on_start）恢复为 ready 就绪态后可正常打开桌面端设置
@@ -1199,7 +1221,7 @@ def test_video_overlay_quality_silent_domains_and_fullscreen(
         # 在线会议 / 协同办公域名（meet.google.com）默认静默零注入，弹窗手动开启后才挂载
         silent_html = (
             "<!doctype html><html><body style='margin:20px'>"
-            "<video id='mvid' src='https://meet.google.com/demo.mp4' "
+            "<video id='mvid' preload='none' src='https://meet.google.com/demo.mp4' "
             "style='width:640px;height:360px;display:block'></video></body></html>"
         )
 
@@ -1212,7 +1234,7 @@ def test_video_overlay_quality_silent_domains_and_fullscreen(
         harness.context.route("https://meet.google.com/**", _handle_meet_route)
         meet_page = harness.context.new_page()
         meet_page.set_viewport_size({"width": 1024, "height": 768})
-        meet_page.goto("https://meet.google.com/abc-defg-hij")
+        meet_page.goto("https://meet.google.com/abc-defg-hij", wait_until="domcontentloaded")
         meet_page.wait_for_selector("#mvid")
         meet_page.mouse.move(150, 120)
         time.sleep(0.35)
