@@ -245,12 +245,47 @@
   let overlayShadow = null;
   /** @type {HTMLElement | null} */
   let overlayLayer = null;
-  /** @type {Map<HTMLVideoElement, { bar: HTMLElement, menu: HTMLElement, menuOpen: boolean, feedbackTimer: number | null, feedbackText: string, feedbackErr: boolean, signature: string }>} */
+  /**
+   * @type {Map<HTMLVideoElement, {
+   *   bar: HTMLElement,
+   *   menu: HTMLElement,
+   *   menuOpen: boolean,
+   *   videoHovered: boolean,
+   *   barHovered: boolean,
+   *   hideTimer: number | null,
+   *   selectedOptionKey: string,
+   *   feedbackTimer: number | null,
+   *   feedbackText: string,
+   *   feedbackErr: boolean,
+   *   signature: string,
+   * }>}
+   */
   const videoOverlays = new Map();
   let syncRaf = 0;
+  let lastPointerX = -1;
+  let lastPointerY = -1;
 
   function isInFullscreen() {
-    return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    return Boolean(
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      document.mozFullScreenElement,
+    );
+  }
+
+  function isVideoInPictureInPicture(video) {
+    if (!video) return false;
+    if (document.pictureInPictureElement === video) return true;
+    if (typeof video.webkitPresentationMode === "string" && video.webkitPresentationMode === "picture-in-picture") {
+      return true;
+    }
+    return false;
+  }
+
+  function formatShortBitrate(bps) {
+    if (!Number.isFinite(bps) || bps <= 0) return "";
+    if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+    return `${Math.round(bps / 1000)} Kbps`;
   }
 
   function formatShortBytes(bytes) {
@@ -285,7 +320,7 @@
     overlayRootHost = document.createElement(OVERLAY_HOST_TAG);
     overlayRootHost.style.cssText =
       "position:fixed;inset:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:2147483646;";
-    overlayShadow = overlayRootHost.attachShadow({ mode: "closed" });
+    overlayShadow = overlayRootHost.attachShadow({ mode: "open" });
 
     const style = document.createElement("style");
     style.textContent = `
@@ -301,24 +336,36 @@
       }
       .bar {
         position: fixed;
-        pointer-events: auto;
+        pointer-events: none;
         display: inline-flex;
         align-items: center;
         gap: 4px;
-        padding: 4px 6px;
+        padding: 3px 5px;
         border-radius: 10px;
-        background: rgba(11, 14, 20, 0.84);
+        background: rgba(11, 14, 20, 0.86);
         border: 1px solid rgba(255, 255, 255, 0.14);
         backdrop-filter: blur(10px);
         -webkit-backdrop-filter: blur(10px);
-        opacity: 0.78;
-        transition: opacity 150ms ease, border-color 150ms ease;
+        opacity: 0;
+        transform: translateY(-2px);
+        transition: opacity 150ms ease, transform 150ms ease, border-color 150ms ease;
         user-select: none;
         box-sizing: border-box;
       }
-      .bar:hover, .bar.active {
+      .bar.visible, .bar.active {
+        opacity: 0.94;
+        pointer-events: auto;
+        transform: translateY(0);
+      }
+      .bar.visible:hover, .bar.active {
         opacity: 1;
         border-color: rgba(56, 189, 248, 0.45);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .bar {
+          transition: none;
+          transform: none;
+        }
       }
       .btn {
         appearance: none;
@@ -416,7 +463,7 @@
         flex-direction: column;
         gap: 2px;
       }
-      .menu-item:hover {
+      .menu-item:hover, .menu-item.selected {
         border-color: rgba(56, 189, 248, 0.45);
         background: rgba(56, 189, 248, 0.12);
       }
@@ -453,6 +500,7 @@
   function destroyAllOverlays() {
     for (const entry of videoOverlays.values()) {
       if (entry.feedbackTimer) clearTimeout(entry.feedbackTimer);
+      if (entry.hideTimer) clearTimeout(entry.hideTimer);
       entry.bar.remove();
     }
     videoOverlays.clear();
@@ -508,7 +556,7 @@
   }
 
   function computeVideoOverlayPosition(video) {
-    if (!video || !video.isConnected || isInFullscreen()) {
+    if (!video || !video.isConnected || isInFullscreen() || isVideoInPictureInPicture(video)) {
       return null;
     }
     const style = window.getComputedStyle(video);
@@ -617,7 +665,114 @@
       if (qDiff !== 0) return qDiff;
       return (b.sizeBytes || 0) - (a.sizeBytes || 0);
     });
-    return { drm: false, drmSystem: null, downloadable };
+    const qualityOptions = buildQualityOptionsForCandidates(downloadable);
+    return { drm: false, drmSystem: null, downloadable, qualityOptions };
+  }
+
+  function buildQualityOptionsForCandidates(downloadableItems) {
+    const raw = [];
+    const parsePx = (label, w, h) => {
+      if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return Math.min(Number(w), Number(h));
+      if (Number.isFinite(h) && h > 0) return Number(h);
+      const m = String(label || "").match(/(\d+)p/i);
+      return m ? Number(m[1]) : 0;
+    };
+    for (const item of downloadableItems) {
+      if (!item || !item.url) continue;
+      const format = item.format || "MEDIA";
+      const filename = item.filename || "";
+      const variants = Array.isArray(item.variants) ? item.variants : [];
+      if (variants.length >= 2) {
+        for (const v of variants) {
+          if (!v || !v.quality) continue;
+          const px = parsePx(v.quality, v.width, v.height);
+          const subUrl = !v.hasDetachedAudio && typeof v.url === "string" && v.url ? v.url : null;
+          raw.push({
+            key: `${subUrl || item.url}|${v.quality}`,
+            quality: v.quality,
+            score: px,
+            format,
+            bandwidth: v.bandwidth ?? null,
+            sizeBytes: null,
+            durationSec: item.durationSec ?? null,
+            filename,
+            url: subUrl || item.url,
+            masterUrl: item.url,
+            preferredQuality: v.quality,
+            preferredHeight: px > 0 ? px : null,
+          });
+        }
+        continue;
+      }
+      const px = parsePx(item.quality, item.width, item.height);
+      const q = item.quality || (px > 0 ? `${px}p` : null);
+      raw.push({
+        key: `${item.url}|${q || ""}`,
+        quality: q,
+        score: px,
+        format,
+        bandwidth: null,
+        sizeBytes: item.sizeBytes ?? null,
+        durationSec: item.durationSec ?? null,
+        filename,
+        url: item.url,
+        masterUrl: null,
+        preferredQuality: q,
+        preferredHeight: px > 0 ? px : null,
+      });
+    }
+    raw.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if ((b.bandwidth || 0) !== (a.bandwidth || 0)) return (b.bandwidth || 0) - (a.bandwidth || 0);
+      return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+    });
+    const out = [];
+    const seen = new Set();
+    for (const opt of raw) {
+      if (seen.has(opt.key)) continue;
+      seen.add(opt.key);
+      out.push(opt);
+    }
+    return out;
+  }
+
+  function updateEntryVisibility(entry) {
+    const shouldShow = Boolean(
+      entry.videoHovered || entry.barHovered || entry.menuOpen || entry.feedbackText,
+    );
+    entry.bar.classList.toggle("visible", shouldShow);
+    entry.bar.classList.toggle("active", Boolean(entry.menuOpen || entry.feedbackText));
+  }
+
+  function syncPointerHoverAt(clientX, clientY) {
+    for (const [video, entry] of videoOverlays) {
+      const rect = video.getBoundingClientRect();
+      const inside =
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom;
+      if (inside) {
+        if (entry.hideTimer) {
+          clearTimeout(entry.hideTimer);
+          entry.hideTimer = null;
+        }
+        if (!entry.videoHovered) {
+          entry.videoHovered = true;
+          updateEntryVisibility(entry);
+        }
+      } else if (entry.videoHovered && !entry.hideTimer) {
+        entry.hideTimer = window.setTimeout(() => {
+          entry.hideTimer = null;
+          entry.videoHovered = false;
+          if (!entry.barHovered && entry.menuOpen) {
+            entry.menuOpen = false;
+            scheduleOverlaySync();
+          }
+          updateEntryVisibility(entry);
+        }, 200);
+      }
+    }
   }
 
   function setEntryFeedback(entry, text, isErr) {
@@ -633,11 +788,30 @@
     scheduleOverlaySync();
   }
 
+  async function sendOverlayOptionDownload(entry, option) {
+    const reply = await sendBg({
+      type: "overlay_download_media",
+      url: option.url,
+      masterUrl: option.masterUrl || "",
+      filename: option.filename || "",
+      preferredQuality: option.preferredQuality || null,
+      preferredHeight: option.preferredHeight || null,
+    });
+    if (reply && reply.ok && reply.accepted) {
+      const suffix = option.quality ? ` · ${option.quality}` : "";
+      setEntryFeedback(entry, `${msg("overlaySent", undefined, "Sent to Solen")}${suffix}`, false);
+    } else if (reply && reply.code === "app-not-running") {
+      setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
+    } else {
+      setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
+    }
+  }
+
   function renderVideoBarContent(video, entry, candidates) {
     const { bar, menu } = entry;
     bar.replaceChildren();
     menu.replaceChildren();
-    bar.classList.toggle("active", Boolean(entry.menuOpen));
+    updateEntryVisibility(entry);
 
     if (entry.feedbackText) {
       const pill = document.createElement("span");
@@ -651,63 +825,64 @@
         ? `DRM (${candidates.drmSystem})`
         : msg("overlayDrmLabel", undefined, "DRM · Unavailable");
       bar.appendChild(badge);
-    } else if (candidates.downloadable.length > 0) {
-      const best = candidates.downloadable[0];
+    } else if (candidates.qualityOptions.length > 0) {
+      const options = candidates.qualityOptions;
+      const currentOpt =
+        options.find((o) => o.key === entry.selectedOptionKey) || options[0];
+      entry.selectedOptionKey = currentOpt.key;
+
       const dlBtn = document.createElement("button");
       dlBtn.type = "button";
       dlBtn.className = "btn primary";
-      dlBtn.textContent = best.quality
-        ? `${msg("overlayBtnDownload", undefined, "Download with Solen")} · ${best.quality}`
+      dlBtn.dataset.role = "overlay-download";
+      dlBtn.textContent = currentOpt.quality
+        ? `${msg("overlayBtnDownload", undefined, "Download with Solen")} · ${currentOpt.quality}`
         : msg("overlayBtnDownload", undefined, "Download with Solen");
       dlBtn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
         ev.preventDefault();
         entry.menuOpen = false;
         dlBtn.disabled = true;
-        const reply = await sendBg({
-          type: "overlay_download_media",
-          url: best.url,
-          filename: best.filename || "",
-        });
-        if (reply && reply.ok && reply.accepted) {
-          setEntryFeedback(entry, msg("overlaySent", undefined, "Sent to Solen"), false);
-        } else if (reply && reply.code === "app-not-running") {
-          setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
-        } else {
-          setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
-        }
+        await sendOverlayOptionDownload(entry, currentOpt);
       });
       bar.appendChild(dlBtn);
 
-      if (candidates.downloadable.length > 1) {
-        const streamsBtn = document.createElement("button");
-        streamsBtn.type = "button";
-        streamsBtn.className = "btn";
-        streamsBtn.textContent = `${msg(
-          "overlayBtnStreams",
-          [String(candidates.downloadable.length)],
-          `Streams (${candidates.downloadable.length})`,
-        )} ▾`;
-        streamsBtn.addEventListener("click", (ev) => {
+      if (options.length > 1) {
+        const hasDistinctQualities = new Set(options.map((o) => o.quality).filter(Boolean)).size >= 2;
+        const dropdownBtn = document.createElement("button");
+        dropdownBtn.type = "button";
+        dropdownBtn.className = "btn";
+        dropdownBtn.dataset.role = "overlay-quality-toggle";
+        dropdownBtn.textContent = hasDistinctQualities && currentOpt.quality
+          ? `${msg("overlayBtnQualitySelect", [currentOpt.quality], currentOpt.quality)} ▾`
+          : `${msg("overlayBtnStreams", [String(options.length)], `Streams (${options.length})`)} ▾`;
+        dropdownBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           ev.preventDefault();
           entry.menuOpen = !entry.menuOpen;
           scheduleOverlaySync();
         });
-        bar.appendChild(streamsBtn);
+        bar.appendChild(dropdownBtn);
 
-        for (const item of candidates.downloadable) {
+        for (const optItem of options) {
           const opt = document.createElement("button");
           opt.type = "button";
-          opt.className = "menu-item";
+          opt.className = optItem.key === currentOpt.key ? "menu-item selected" : "menu-item";
+          opt.dataset.role = "overlay-quality-option";
+          if (optItem.quality) {
+            opt.dataset.quality = optItem.quality;
+          }
           const nameEl = document.createElement("div");
           nameEl.className = "menu-name";
-          nameEl.textContent = item.filename || item.url;
-          const metaParts = [item.format || "MEDIA"];
-          if (item.quality) metaParts.push(item.quality);
-          const dur = formatShortDuration(item.durationSec);
+          nameEl.textContent = optItem.quality
+            ? `${optItem.quality}${optItem.filename ? ` · ${optItem.filename}` : ""}`
+            : optItem.filename || optItem.format;
+          const metaParts = [optItem.format || "MEDIA"];
+          const br = formatShortBitrate(optItem.bandwidth);
+          if (br) metaParts.push(br);
+          const dur = formatShortDuration(optItem.durationSec);
           if (dur) metaParts.push(dur);
-          const sz = formatShortBytes(item.sizeBytes);
+          const sz = formatShortBytes(optItem.sizeBytes);
           if (sz) metaParts.push(sz);
           const metaEl = document.createElement("div");
           metaEl.className = "menu-meta";
@@ -717,51 +892,44 @@
           opt.addEventListener("click", async (ev) => {
             ev.stopPropagation();
             ev.preventDefault();
+            entry.selectedOptionKey = optItem.key;
+            entry.menuOpen = false;
+            await sendOverlayOptionDownload(entry, optItem);
+          });
+          menu.appendChild(opt);
+        }
+
+        if (candidates.downloadable.length > 1) {
+          const batchWrap = document.createElement("div");
+          batchWrap.className = "menu-batch";
+          const batchBtn = document.createElement("button");
+          batchBtn.type = "button";
+          batchBtn.className = "btn primary";
+          batchBtn.dataset.role = "overlay-batch-all";
+          batchBtn.textContent = msg(
+            "overlayBtnBatchAll",
+            [String(candidates.downloadable.length)],
+            `Batch preview all (${candidates.downloadable.length})`,
+          );
+          batchBtn.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
             entry.menuOpen = false;
             const reply = await sendBg({
-              type: "overlay_download_media",
-              url: item.url,
-              filename: item.filename || "",
+              type: "overlay_download_batch",
+              urls: candidates.downloadable.map((i) => i.url),
             });
             if (reply && reply.ok && reply.accepted) {
-              setEntryFeedback(entry, msg("overlaySent", undefined, "Sent to Solen"), false);
+              setEntryFeedback(entry, msg("btnBatchSent", undefined, "Sent to batch preview"), false);
             } else if (reply && reply.code === "app-not-running") {
               setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
             } else {
               setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
             }
           });
-          menu.appendChild(opt);
+          batchWrap.appendChild(batchBtn);
+          menu.appendChild(batchWrap);
         }
-
-        const batchWrap = document.createElement("div");
-        batchWrap.className = "menu-batch";
-        const batchBtn = document.createElement("button");
-        batchBtn.type = "button";
-        batchBtn.className = "btn primary";
-        batchBtn.textContent = msg(
-          "overlayBtnBatchAll",
-          [String(candidates.downloadable.length)],
-          `Batch preview all (${candidates.downloadable.length})`,
-        );
-        batchBtn.addEventListener("click", async (ev) => {
-          ev.stopPropagation();
-          ev.preventDefault();
-          entry.menuOpen = false;
-          const reply = await sendBg({
-            type: "overlay_download_batch",
-            urls: candidates.downloadable.map((i) => i.url),
-          });
-          if (reply && reply.ok && reply.accepted) {
-            setEntryFeedback(entry, msg("btnBatchSent", undefined, "Sent to batch preview"), false);
-          } else if (reply && reply.code === "app-not-running") {
-            setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
-          } else {
-            setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
-          }
-        });
-        batchWrap.appendChild(batchBtn);
-        menu.appendChild(batchWrap);
       }
     }
 
@@ -772,6 +940,7 @@
     const disableBtn = document.createElement("button");
     disableBtn.type = "button";
     disableBtn.className = "btn subtle";
+    disableBtn.dataset.role = "overlay-disable-site";
     disableBtn.textContent = msg("overlayBtnDisableSite", undefined, "Hide on this site");
     disableBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -786,15 +955,15 @@
     });
     bar.appendChild(disableBtn);
 
-    menu.classList.toggle("hidden", !entry.menuOpen || candidates.downloadable.length <= 1);
+    menu.classList.toggle("hidden", !entry.menuOpen || candidates.qualityOptions.length <= 1);
     bar.appendChild(menu);
   }
 
   function buildOverlaySignature(entry, candidates) {
-    const itemsSig = candidates.downloadable
-      .map((i) => `${i.url}|${i.quality || ""}|${i.sizeBytes || ""}|${i.durationSec || ""}|${i.format || ""}`)
+    const optsSig = candidates.qualityOptions
+      .map((o) => `${o.key}|${o.bandwidth || ""}|${o.sizeBytes || ""}|${o.durationSec || ""}|${o.format || ""}`)
       .join(";");
-    return `${candidates.drm ? "1" : "0"}|${candidates.drmSystem || ""}|${entry.menuOpen ? "1" : "0"}|${entry.feedbackText}|${entry.feedbackErr ? "1" : "0"}|${itemsSig}`;
+    return `${candidates.drm ? "1" : "0"}|${candidates.drmSystem || ""}|${entry.menuOpen ? "1" : "0"}|${entry.selectedOptionKey}|${entry.feedbackText}|${entry.feedbackErr ? "1" : "0"}|${optsSig}`;
   }
 
   function syncVideoOverlays() {
@@ -828,12 +997,32 @@
           bar,
           menu,
           menuOpen: false,
+          videoHovered: false,
+          barHovered: false,
+          hideTimer: null,
+          selectedOptionKey: "",
           feedbackTimer: null,
           feedbackText: "",
           feedbackErr: false,
           signature: "",
         };
+        bar.addEventListener("mouseenter", () => {
+          entry.barHovered = true;
+          if (entry.hideTimer) {
+            clearTimeout(entry.hideTimer);
+            entry.hideTimer = null;
+          }
+          updateEntryVisibility(entry);
+        });
+        bar.addEventListener("mouseleave", () => {
+          entry.barHovered = false;
+          syncPointerHoverAt(lastPointerX, lastPointerY);
+          updateEntryVisibility(entry);
+        });
         videoOverlays.set(video, entry);
+        if (lastPointerX >= 0 && lastPointerY >= 0) {
+          syncPointerHoverAt(lastPointerX, lastPointerY);
+        }
       }
 
       entry.bar.style.top = `${pos.top}px`;
@@ -842,12 +1031,15 @@
       if (nextSig !== entry.signature) {
         entry.signature = nextSig;
         renderVideoBarContent(video, entry, candidates);
+      } else {
+        updateEntryVisibility(entry);
       }
     }
 
     for (const [video, entry] of Array.from(videoOverlays.entries())) {
       if (!activeVideos.has(video)) {
         if (entry.feedbackTimer) clearTimeout(entry.feedbackTimer);
+        if (entry.hideTimer) clearTimeout(entry.hideTimer);
         entry.bar.remove();
         videoOverlays.delete(video);
       }
@@ -967,8 +1159,40 @@
       },
       true,
     );
-    document.addEventListener("fullscreenchange", scheduleOverlaySync, true);
-    document.addEventListener("webkitfullscreenchange", scheduleOverlaySync, true);
+    window.addEventListener(
+      "mousemove",
+      (ev) => {
+        lastPointerX = ev.clientX;
+        lastPointerY = ev.clientY;
+        if (videoOverlays.size > 0) {
+          syncPointerHoverAt(ev.clientX, ev.clientY);
+        }
+      },
+      { passive: true, capture: true },
+    );
+    document.addEventListener(
+      "mouseleave",
+      () => {
+        lastPointerX = -1;
+        lastPointerY = -1;
+        for (const entry of videoOverlays.values()) {
+          if (entry.hideTimer) {
+            clearTimeout(entry.hideTimer);
+            entry.hideTimer = null;
+          }
+          entry.videoHovered = false;
+          entry.barHovered = false;
+          updateEntryVisibility(entry);
+        }
+      },
+      { passive: true },
+    );
+    document.addEventListener("fullscreenchange", syncVideoOverlays, true);
+    document.addEventListener("webkitfullscreenchange", syncVideoOverlays, true);
+    document.addEventListener("mozfullscreenchange", syncVideoOverlays, true);
+    document.addEventListener("enterpictureinpicture", syncVideoOverlays, true);
+    document.addEventListener("leavepictureinpicture", syncVideoOverlays, true);
+    document.addEventListener("webkitpresentationmodechanged", syncVideoOverlays, true);
   }
 
   if (document.readyState === "loading") {

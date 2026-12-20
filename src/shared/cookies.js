@@ -10,6 +10,7 @@
 
 import {
   CAPABILITY_CHOOSE_VIDEO,
+  CAPABILITY_PREFERRED_QUALITY,
   CAPABILITY_SITE_COOKIES,
   CAPABILITY_STREAM_MANIFEST,
   MAX_INLINE_MANIFEST_BYTES,
@@ -57,6 +58,9 @@ export function negotiateHostCapabilities(reply) {
   if (reply?.streamManifest === true) {
     caps.add(CAPABILITY_STREAM_MANIFEST);
   }
+  if (reply?.preferredQuality === true) {
+    caps.add(CAPABILITY_PREFERRED_QUALITY);
+  }
   const rawProto = Number(reply?.protocolVersion);
   const protocolVersion = Number.isInteger(rawProto) && rawProto >= 1 ? rawProto : 1;
   return {
@@ -65,6 +69,7 @@ export function negotiateHostCapabilities(reply) {
     chooseVideo: caps.has(CAPABILITY_CHOOSE_VIDEO),
     siteCookies: caps.has(CAPABILITY_SITE_COOKIES),
     streamManifest: caps.has(CAPABILITY_STREAM_MANIFEST),
+    preferredQuality: caps.has(CAPABILITY_PREFERRED_QUALITY),
   };
 }
 

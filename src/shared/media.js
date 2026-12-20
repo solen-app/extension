@@ -87,13 +87,40 @@ export function classifyMediaResource(rawUrl, contentType = "") {
 }
 
 /**
+ * 解析安全的 HLS 变体子流地址（拦截非 http(s) 与 HTTPS -> HTTP 降级地址）。
+ *
+ * @param {string} rawUri
+ * @param {string} baseUrl
+ * @returns {string | null}
+ */
+function resolveSafeVariantUrl(rawUri, baseUrl) {
+  const uri = String(rawUri || "").trim();
+  if (!uri || uri.startsWith("#") || !baseUrl) {
+    return null;
+  }
+  try {
+    const base = new URL(baseUrl);
+    const resolved = new URL(uri, base);
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+      return null;
+    }
+    if (base.protocol === "https:" && resolved.protocol === "http:") {
+      return null;
+    }
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 检查 HLS 清单文本是否包含 DRM 加密特征（SAMPLE-AES / Widevine / FairPlay / PlayReady），
- * 并尽量解析可确认的最高分辨率（画质）与总时长。
+ * 并解析最高分辨率、总时长、是否包含独立外挂音轨（TYPE=AUDIO + URI）及可选清晰度变体列表。
  *
  * @param {string} text
- * @returns {{ drm: boolean, drmSystem: string | null, quality: string | null, durationSec: number | null }}
+ * @param {string} [baseUrl]
  */
-export function inspectHlsManifest(text) {
+export function inspectHlsManifest(text, baseUrl = "") {
   const source = String(text || "");
   let drm = false;
   let drmSystem = null;
@@ -111,21 +138,80 @@ export function inspectHlsManifest(text) {
       drmSystem = "SAMPLE-AES";
     }
   }
+  const hasDetachedAudio = /#EXT-X-MEDIA:[^\n]*\bTYPE\s*=\s*AUDIO\b[^\n]*\bURI\s*=\s*"[^"]+"/i.test(
+    source,
+  );
   let bestShortSide = 0;
   let bestWidth = null;
   let bestHeight = null;
-  for (const match of source.matchAll(/RESOLUTION\s*=\s*(\d+)x(\d+)/gi)) {
-    const w = Number(match[1]);
-    const h = Number(match[2]);
-    if (w > 0 && h > 0) {
-      const shortSide = Math.min(w, h);
-      if (shortSide > bestShortSide) {
-        bestShortSide = shortSide;
-        bestWidth = w;
-        bestHeight = h;
+  const lines = source.split(/\r?\n/);
+  const rawVariants = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.toUpperCase().startsWith("#EXT-X-STREAM-INF:")) {
+      continue;
+    }
+    const attrs = line.slice("#EXT-X-STREAM-INF:".length);
+    let uriLine = "";
+    for (let j = i + 1; j < lines.length; j++) {
+      const candidate = lines[j].trim();
+      if (!candidate || candidate.startsWith("#")) continue;
+      uriLine = candidate;
+      i = j;
+      break;
+    }
+    const resMatch = attrs.match(/\bRESOLUTION\s*=\s*(\d+)x(\d+)/i);
+    const bwMatch =
+      attrs.match(/\bAVERAGE-BANDWIDTH\s*=\s*(\d+)/i) || attrs.match(/\bBANDWIDTH\s*=\s*(\d+)/i);
+    const fpsMatch = attrs.match(/\bFRAME-RATE\s*=\s*([0-9]+(?:\.[0-9]+)?)/i);
+    const codecsMatch = attrs.match(/\bCODECS\s*=\s*"([^"]+)"/i);
+    let w = null;
+    let h = null;
+    let shortSide = 0;
+    if (resMatch) {
+      w = Number(resMatch[1]);
+      h = Number(resMatch[2]);
+      if (w > 0 && h > 0) {
+        shortSide = Math.min(w, h);
+        if (shortSide > bestShortSide) {
+          bestShortSide = shortSide;
+          bestWidth = w;
+          bestHeight = h;
+        }
       }
     }
+    const bandwidth = bwMatch ? Number(bwMatch[1]) : null;
+    const frameRate = fpsMatch ? Number(fpsMatch[1]) : null;
+    const codecs = codecsMatch ? codecsMatch[1] : null;
+    const quality = shortSide > 0 ? `${shortSide}p` : null;
+    if (quality && !drm) {
+      const resolvedUrl = hasDetachedAudio ? null : resolveSafeVariantUrl(uriLine, baseUrl);
+      rawVariants.push({
+        quality,
+        width: w,
+        height: h,
+        shortSide,
+        bandwidth: Number.isFinite(bandwidth) && bandwidth > 0 ? bandwidth : null,
+        frameRate: Number.isFinite(frameRate) && frameRate > 0 ? frameRate : null,
+        codecs,
+        url: resolvedUrl,
+        hasDetachedAudio,
+      });
+    }
   }
+  rawVariants.sort((a, b) => {
+    if (b.shortSide !== a.shortSide) return b.shortSide - a.shortSide;
+    return (b.bandwidth || 0) - (a.bandwidth || 0);
+  });
+  const variants = [];
+  const seenQuality = new Set();
+  for (const v of rawVariants) {
+    if (seenQuality.has(v.quality)) continue;
+    seenQuality.add(v.quality);
+    const { shortSide, ...clean } = v;
+    variants.push(clean);
+  }
+
   let durationSec = 0;
   let hasInf = false;
   for (const match of source.matchAll(/#EXTINF:([0-9]+(?:\.[0-9]+)?)/gi)) {
@@ -142,14 +228,15 @@ export function inspectHlsManifest(text) {
     width: bestWidth,
     height: bestHeight,
     durationSec: hasInf ? Math.round(durationSec) : null,
+    hasDetachedAudio,
+    variants,
   };
 }
 
 /**
- * 检查 DASH MPD 清单文本是否包含 DRM ContentProtection，并提取可确认的最高分辨率与时长。
+ * 检查 DASH MPD 清单文本是否包含 DRM ContentProtection，并提取可确认的最高分辨率、时长与多档清晰度变体。
  *
  * @param {string} text
- * @returns {{ drm: boolean, drmSystem: string | null, quality: string | null, durationSec: number | null }}
  */
 export function inspectDashManifest(text) {
   const source = String(text || "");
@@ -176,6 +263,7 @@ export function inspectDashManifest(text) {
   let bestShortSide = 0;
   let bestWidth = null;
   let bestHeight = null;
+  const rawVariants = [];
   for (const match of source.matchAll(/<Representation\b[^>]*>/gi)) {
     const tag = match[0];
     const wMatch = tag.match(/\bwidth\s*=\s*"(\d+)"/i);
@@ -190,8 +278,36 @@ export function inspectDashManifest(text) {
           bestWidth = w;
           bestHeight = h;
         }
+        if (!drm) {
+          const bwMatch = tag.match(/\bbandwidth\s*=\s*"(\d+)"/i);
+          const codecsMatch = tag.match(/\bcodecs\s*=\s*"([^"]+)"/i);
+          const bw = bwMatch ? Number(bwMatch[1]) : null;
+          rawVariants.push({
+            quality: `${shortSide}p`,
+            width: w,
+            height: h,
+            shortSide,
+            bandwidth: Number.isFinite(bw) && bw > 0 ? bw : null,
+            frameRate: null,
+            codecs: codecsMatch ? codecsMatch[1] : null,
+            url: null,
+            hasDetachedAudio: true,
+          });
+        }
       }
     }
+  }
+  rawVariants.sort((a, b) => {
+    if (b.shortSide !== a.shortSide) return b.shortSide - a.shortSide;
+    return (b.bandwidth || 0) - (a.bandwidth || 0);
+  });
+  const variants = [];
+  const seenQuality = new Set();
+  for (const v of rawVariants) {
+    if (seenQuality.has(v.quality)) continue;
+    seenQuality.add(v.quality);
+    const { shortSide, ...clean } = v;
+    variants.push(clean);
   }
   const durMatch = source.match(/mediaPresentationDuration\s*=\s*"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?"/i);
   let durationSec = null;
@@ -208,6 +324,8 @@ export function inspectDashManifest(text) {
     width: bestWidth,
     height: bestHeight,
     durationSec,
+    hasDetachedAudio: true,
+    variants,
   };
 }
 

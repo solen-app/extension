@@ -23,6 +23,7 @@ import {
   METHOD_CACHE_TTL_MS,
   STORAGE_KEY_COOKIE_AUTHORIZED_SITES,
   STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
+  STORAGE_KEY_OVERLAY_ENABLED_HOSTS,
 } from "./shared/constants.js";
 import {
   MAX_BATCH_FRAME_BYTES,
@@ -58,6 +59,7 @@ import {
 import { NativeBridgeClient, api } from "./shared/native.js";
 import {
   applyOverlaySiteToggle,
+  isDefaultSilentOverlayHost,
   isOverlayDisabledForHost,
 } from "./shared/overlay.js";
 import {
@@ -75,8 +77,9 @@ const bridge = new NativeBridgeClient({
 let appRunning = false;
 let hostCapabilities = negotiateHostCapabilities(null);
 
-/** 普通窗口持久化的禁用视频悬浮按钮站点列表 */
+/** 普通窗口持久化的禁用与在默认静默站点手动开启的视频悬浮按钮站点列表 */
 let persistedDisabledOverlayHosts = [];
+let persistedEnabledOverlayHosts = [];
 let overlayPrefsLoaded = false;
 
 /** 普通窗口持久化的已授权向桌面端提供站点 Cookie 的站点列表（无痕窗口严禁读写） */
@@ -200,14 +203,18 @@ async function ensureOverlayPrefsLoaded() {
   try {
     const stored = await promisify(
       api.storage.local.get.bind(api.storage.local),
-      [STORAGE_KEY_OVERLAY_DISABLED_HOSTS],
+      [STORAGE_KEY_OVERLAY_DISABLED_HOSTS, STORAGE_KEY_OVERLAY_ENABLED_HOSTS],
     );
-    const list = stored?.[STORAGE_KEY_OVERLAY_DISABLED_HOSTS];
-    if (Array.isArray(list)) {
-      persistedDisabledOverlayHosts = list.filter((s) => typeof s === "string" && s.trim());
+    const disabledList = stored?.[STORAGE_KEY_OVERLAY_DISABLED_HOSTS];
+    if (Array.isArray(disabledList)) {
+      persistedDisabledOverlayHosts = disabledList.filter((s) => typeof s === "string" && s.trim());
+    }
+    const enabledList = stored?.[STORAGE_KEY_OVERLAY_ENABLED_HOSTS];
+    if (Array.isArray(enabledList)) {
+      persistedEnabledOverlayHosts = enabledList.filter((s) => typeof s === "string" && s.trim());
     }
   } catch {
-    // 忽略存储读取错误，默认全部站点开启
+    // 忽略存储读取错误，保持内置默认策略
   }
   return persistedDisabledOverlayHosts;
 }
@@ -218,7 +225,12 @@ function isOverlayEnabledForTab(pageUrl, incognito) {
     return false;
   }
   const overrides = incognito ? sessionOverlayOverrides : {};
-  return !isOverlayDisabledForHost(host, persistedDisabledOverlayHosts, overrides);
+  return !isOverlayDisabledForHost(
+    host,
+    persistedDisabledOverlayHosts,
+    overrides,
+    persistedEnabledOverlayHosts,
+  );
 }
 
 async function setOverlaySiteEnabled(host, enabled, incognito) {
@@ -228,15 +240,18 @@ async function setOverlaySiteEnabled(host, enabled, incognito) {
     enabled: Boolean(enabled),
     incognito: Boolean(incognito),
     persistedDisabledHosts: persistedDisabledOverlayHosts,
+    persistedEnabledHosts: persistedEnabledOverlayHosts,
     sessionOverrides: sessionOverlayOverrides,
   });
   persistedDisabledOverlayHosts = next.persistedDisabledHosts;
+  persistedEnabledOverlayHosts = next.persistedEnabledHosts;
   sessionOverlayOverrides = next.sessionOverrides;
   // 私密窗口零持久化铁律：incognito === true 时 shouldPersist 恒为 false，绝不触碰 storage.local
   if (next.shouldPersist && api.storage?.local) {
     try {
       await promisify(api.storage.local.set.bind(api.storage.local), {
         [STORAGE_KEY_OVERLAY_DISABLED_HOSTS]: persistedDisabledOverlayHosts,
+        [STORAGE_KEY_OVERLAY_ENABLED_HOSTS]: persistedEnabledOverlayHosts,
       });
     } catch {
       // 存储写入失败不影响当前内存态
@@ -861,6 +876,12 @@ function recordMediaItem(tabId, rawItem) {
   const requestHeaders = Array.isArray(rawItem.requestHeaders) && rawItem.requestHeaders.length > 0
     ? rawItem.requestHeaders
     : (existing?.requestHeaders ?? null);
+  const variants = drm
+    ? []
+    : Array.isArray(rawItem.variants) && rawItem.variants.length > 0
+      ? rawItem.variants
+      : (existing?.variants ?? []);
+  const hasDetachedAudio = Boolean(rawItem.hasDetachedAudio ?? existing?.hasDetachedAudio ?? false);
   const merged = {
     url: existing?.nonGet === false && rawItem.nonGet !== false ? existing.url : rawItem.url,
     key,
@@ -880,6 +901,8 @@ function recordMediaItem(tabId, rawItem) {
     downloadable,
     drm,
     drmSystem,
+    variants,
+    hasDetachedAudio,
     manifestText,
     manifestCapturedAt,
     requestHeaders,
@@ -1133,9 +1156,26 @@ async function submitSingleDownload({
 }
 
 async function sendSingleDownload(
-  { mode, url, pageUrl, filename, incognito, method = "GET", streamManifest = null },
+  {
+    mode,
+    url,
+    pageUrl,
+    filename,
+    incognito,
+    method = "GET",
+    streamManifest = null,
+    preferredQuality = null,
+    preferredHeight = null,
+  },
   headers,
 ) {
+  const qualityExtras =
+    hostCapabilities.preferredQuality && (preferredQuality || preferredHeight)
+      ? {
+          ...(typeof preferredQuality === "string" && preferredQuality ? { preferredQuality } : {}),
+          ...(Number.isInteger(preferredHeight) && preferredHeight > 0 ? { preferredHeight } : {}),
+        }
+      : {};
   const basePayload = {
     mode,
     // 为主程序建单和返回确认预留两秒，避免它在浏览器已放行后才收到排队的请求。
@@ -1146,6 +1186,7 @@ async function sendSingleDownload(
     headers,
     incognito: Boolean(incognito),
     method,
+    ...qualityExtras,
   };
   const payload = attachManifestWithinBudget(basePayload, streamManifest, MAX_BATCH_FRAME_BYTES);
   const reply = await bridge.request("download", payload, 6000);
@@ -1553,7 +1594,7 @@ async function inspectManifestForTab(tabId, url, format, incognito, cookieStoreI
     const text = await resp.text();
     if (text.length > 512 * 1024) return;
     if (bucket !== tabMedia.get(tabId) || bucket?.items.get(mediaKey({url, format, frameId}))?.url !== url) return;
-    const parsed = format === "HLS" ? inspectHlsManifest(text) : inspectDashManifest(text);
+    const parsed = format === "HLS" ? inspectHlsManifest(text, url) : inspectDashManifest(text);
     const byteLen = new TextEncoder().encode(text).byteLength;
     const canCacheManifest = !parsed.drm && byteLen > 0 && byteLen <= MAX_INLINE_MANIFEST_BYTES;
     recordMediaItem(tabId, {
@@ -1566,6 +1607,8 @@ async function inspectManifestForTab(tabId, url, format, incognito, cookieStoreI
       durationSec: parsed.durationSec,
       drm: parsed.drm,
       drmSystem: parsed.drmSystem,
+      variants: parsed.variants,
+      hasDetachedAudio: parsed.hasDetachedAudio,
       manifestText: canCacheManifest ? text : null,
       manifestCapturedAt: canCacheManifest ? Date.now() : null,
     });
@@ -1870,6 +1913,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ...item,
         drm: true,
         drmSystem: item.drmSystem || bucket.drmSystem,
+        variants: [],
         manifestText: null,
         manifestCapturedAt: null,
         status: "drm",
@@ -1951,9 +1995,23 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
       const bucket = tabMedia.get(tabId);
       const targetUrl = String(msg.url || "");
+      const masterUrl = String(msg.masterUrl || "");
+      const senderFrame = sender.frameId ?? null;
       const item = bucket && [...bucket.items.values()].find((entry) =>
-        entry.url === targetUrl && entry.frameId === (sender.frameId ?? null));
-      if (bucket?.drmDetected || item?.drm || item?.status === "drm") {
+        entry.url === targetUrl && entry.frameId === senderFrame);
+      const masterItem =
+        !item && masterUrl && bucket
+          ? [...bucket.items.values()].find(
+              (entry) =>
+                entry.url === masterUrl &&
+                entry.frameId === senderFrame &&
+                entry.status === "supported" &&
+                !entry.drm &&
+                Array.isArray(entry.variants) &&
+                entry.variants.some((v) => v && v.url === targetUrl && !v.hasDetachedAudio),
+            )
+          : null;
+      if (bucket?.drmDetected || item?.drm || item?.status === "drm" || masterItem?.drm) {
         sendResponse({
           ok: false,
           accepted: false,
@@ -1962,7 +2020,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      const differentFrame = !item && bucket && [...bucket.items.values()].some((entry) => entry.url === targetUrl);
+      const differentFrame =
+        !item &&
+        !masterItem &&
+        bucket &&
+        [...bucket.items.values()].some((entry) => entry.url === targetUrl);
       if (differentFrame || (item && item.status !== "supported")) {
         sendResponse({
           ok: false,
@@ -1981,8 +2043,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      // 未在 tabMedia 命中的直链必须经 classifyMediaResource 二次核验，严禁放行 FLV / 切片 / 未知格式
-      if (!item) {
+      // 未在 tabMedia 或已验证主清单变体中命中的直链必须经 classifyMediaResource 二次核验，严禁放行 FLV / 切片 / 未知格式
+      if (!item && !masterItem) {
         const classified = classifyMediaResource(targetUrl, "");
         if (!classified || !classified.downloadable) {
           sendResponse({
@@ -1996,17 +2058,43 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       try {
         const frameUrl = sender.url || "";
+        const contextOwner = item || masterItem;
+        const canShareMasterHeaders =
+          masterItem &&
+          (() => {
+            try {
+              return new URL(masterItem.url).origin === new URL(targetUrl).origin;
+            } catch {
+              return false;
+            }
+          })();
+        const effectiveMediaItem = item
+          ? item
+          : masterItem
+            ? {
+                url: targetUrl,
+                pageUrl: masterItem.pageUrl,
+                frameUrl: masterItem.frameUrl,
+                requestHeaders: canShareMasterHeaders ? masterItem.requestHeaders : null,
+              }
+            : null;
+        const preferredQuality =
+          typeof msg.preferredQuality === "string" ? msg.preferredQuality.trim().slice(0, 16) : null;
+        const preferredHeight =
+          Number.isInteger(msg.preferredHeight) && msg.preferredHeight > 0 ? msg.preferredHeight : null;
         const reply = await submitSingleDownload({
           mode: "media",
           url: targetUrl,
-          pageUrl: item?.pageUrl || ctx.pageUrl,
+          pageUrl: contextOwner?.pageUrl || ctx.pageUrl,
           extraSourceUrls: [frameUrl, ctx.pageUrl].filter(Boolean),
-          strictSameSiteCookies: !item,
-          filename: item?.filename || msg.filename || "",
+          strictSameSiteCookies: !contextOwner,
+          filename: contextOwner?.filename || msg.filename || "",
           incognito: ctx.incognito,
           cookieStoreId: ctx.cookieStoreId,
           method: "GET",
-          mediaItem: item || null,
+          preferredQuality,
+          preferredHeight,
+          mediaItem: effectiveMediaItem,
         });
         sendResponse(reply);
       } catch (err) {
@@ -2146,6 +2234,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           : null,
         overlayEnabled: siteHost ? isOverlayEnabledForTab(tabUrl, incognito) : false,
+        overlayDefaultSilent: siteHost ? isDefaultSilentOverlayHost(siteHost) : false,
         cookieAuth: {
           currentSite: cookieTarget ? cookieTarget.site : "",
           currentAuthKey: cookieTarget ? cookieTarget.authKey : "",

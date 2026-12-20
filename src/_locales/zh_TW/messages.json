@@ -275,5 +275,15 @@
   "cookieBtnRevokeAll": {
     "message": "全部撤銷",
     "description": "Revoke all authorized cookie sites"
+  },
+  "overlayBtnQualitySelect": {
+    "message": "畫質 $QUALITY$",
+    "placeholders": {
+      "quality": { "content": "$1" }
+    }
+  },
+  "overlayDefaultSilentHint": {
+    "message": "辦公與會議網站預設靜默，可手動開啟",
+    "description": "Hint shown in popup for sites muted by default"
   }
 }
