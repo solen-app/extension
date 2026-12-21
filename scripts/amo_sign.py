@@ -957,24 +957,22 @@ def sync_site_checkout(
             )
             commit_sha = _run_git(site_dir, ["rev-parse", "HEAD"], env=git_env)
             if push:
-                # 在 shallow clone 下先尝试拉取远端同名分支建立 --force-with-lease 基准（远端不存在时忽略）
-                subprocess.run(
-                    [
-                        "git",
-                        "fetch",
-                        "--depth=1",
-                        remote,
-                        f"refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}",
-                    ],
-                    cwd=str(site_dir),
+                # 使用 ls-remote 精确获取远端分支当前提交作为 --force-with-lease 租约值，
+                # 兼容 --depth=1 / --single-branch 浅克隆且保持严格的 CAS 防覆盖保护。
+                ls_out = _run_git(
+                    site_dir,
+                    ["ls-remote", "--heads", remote, f"refs/heads/{target_branch}"],
                     env=git_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
                 )
+                expected_remote_sha = ls_out.splitlines()[0].split()[0] if ls_out.strip() else ""
                 _run_git(
                     site_dir,
-                    ["push", "--force-with-lease", remote, f"HEAD:refs/heads/{target_branch}"],
+                    [
+                        "push",
+                        f"--force-with-lease=refs/heads/{target_branch}:{expected_remote_sha}",
+                        remote,
+                        f"HEAD:refs/heads/{target_branch}",
+                    ],
                     env=git_env,
                 )
 

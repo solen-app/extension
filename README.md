@@ -39,6 +39,15 @@ AMO_JWT_ISSUER="user:..." AMO_JWT_SECRET="..." \
   uv run --no-sync python scripts/amo_sign.py sign --out dist/release --sha256sums dist/release/SHA256SUMS
 ```
 
+## 商店提审物料与展示图（Chrome / Edge / Firefox AMO）
+
+三语商店文案、权限最小化审查说明、独立隐私政策与标准尺寸展示图位于 [`store/`](store/) 目录：
+
+```bash
+uv run --no-sync python scripts/store_assets.py render --out store/screenshots
+uv run --no-sync python scripts/store_assets.py verify
+```
+
 ## 许可证
 
 [MIT License](LICENSE)
