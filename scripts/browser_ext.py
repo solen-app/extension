@@ -3,7 +3,9 @@
 用法：
 - `python scripts/browser_ext.py verify [--solen-core PATH]`：核对双端清单、固定扩展 ID 与宿主契约一致、
   三语 `_locales` 键集对齐、图标与 JS 语法；
-- `python scripts/browser_ext.py build --out dist`：生成 `chromium/`、`firefox/` 目录与确定性 `.zip` 包。
+- `python scripts/browser_ext.py build --out dist`：生成 `chromium/`、`firefox/` 目录与确定性 `.zip` 包；
+- `python scripts/browser_ext.py release --out dist/release [--tag vX.Y.Z] [--notes-out PATH]`：
+  双次构建校验字节确定性，输出带版本号的 `.zip` 发行资产与 `SHA256SUMS`，并从 `CHANGELOG.md` 提取对应版本说明。
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from typing import Any, cast
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXT_SRC = REPO_ROOT / "src"
 CONTRACT_PATH = REPO_ROOT / "contract.json"
+CHANGELOG_PATH = REPO_ROOT / "CHANGELOG.md"
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 REQUIRED_LOCALES = ("zh_CN", "zh_TW", "en")
@@ -106,7 +109,7 @@ def cross_check_solen_core(core_dir: Path, contract: dict[str, str]) -> None:
 def read_js_constants(constants_js: Path) -> dict[str, str]:
     """从 `src/shared/constants.js` 提取宿主名、版本与批量上限常量。"""
     text = constants_js.read_text(encoding="utf-8")
-    wanted = ("NATIVE_HOST_NAME", "EXTENSION_VERSION", "MIN_EXTENSION_VERSION")
+    wanted = ("NATIVE_HOST_NAME", "EXTENSION_VERSION", "MIN_EXTENSION_VERSION", "MIN_HOST_VERSION")
     found: dict[str, str] = {}
     for name in wanted:
         match = re.search(rf'export const {name}\s*=\s*"([^"]+)"\s*;', text)
@@ -237,6 +240,13 @@ def verify_extension(
             msg = f"JS {key} ({js_consts[key]!r}) 与 contract.json ({contract[key]!r}) 不一致"
             raise ValueError(msg)
 
+    if js_consts["MIN_HOST_VERSION"] != contract["MIN_EXTENSION_VERSION"]:
+        msg = (
+            f"JS MIN_HOST_VERSION ({js_consts['MIN_HOST_VERSION']!r}) 与契约最低兼容基线 "
+            f"({contract['MIN_EXTENSION_VERSION']!r}) 不一致"
+        )
+        raise ValueError(msg)
+
     pub_key = chromium.get("key")
     if not isinstance(pub_key, str) or not pub_key:
         msg = "manifest.chromium.json 缺少固定扩展 ID 所需的 RSA 公钥 key"
@@ -261,6 +271,7 @@ def verify_extension(
 
     return {
         "version": ver_c,
+        "min_host_version": js_consts["MIN_HOST_VERSION"],
         "chromium_id": computed_id,
         "firefox_id": gecko_id_raw,
         "native_host": contract["NATIVE_HOST_NAME"],
@@ -307,6 +318,98 @@ def build_extension(out_dir: Path, src: Path = EXT_SRC) -> dict[str, Path]:
     return artifacts
 
 
+def extract_changelog_notes(version: str, changelog_path: Path = CHANGELOG_PATH) -> str:
+    """从 `CHANGELOG.md` 提取指定版本的变更说明正文。"""
+    if not changelog_path.is_file():
+        msg = f"缺少更新日志：{changelog_path}"
+        raise ValueError(msg)
+    lines = changelog_path.read_text(encoding="utf-8").splitlines()
+    header_re = re.compile(rf"^## \[{re.escape(version)}\](?:\s+-\s+\d{{4}}-\d{{2}}-\d{{2}})?\s*$")
+    next_section_re = re.compile(r"^## \[")
+    collecting = False
+    collected: list[str] = []
+    for line in lines:
+        if not collecting:
+            if header_re.match(line):
+                collecting = True
+            continue
+        if next_section_re.match(line):
+            break
+        collected.append(line)
+    if not collecting:
+        msg = f"{changelog_path} 中未找到版本章节 ## [{version}]"
+        raise ValueError(msg)
+    notes = "\n".join(collected).strip()
+    if not notes:
+        msg = f"{changelog_path} 中版本章节 ## [{version}] 内容为空"
+        raise ValueError(msg)
+    return notes + "\n"
+
+
+def sha256_hex(path: Path) -> str:
+    """计算文件的十六进制 SHA-256 摘要。"""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def package_release(
+    out_dir: Path,
+    *,
+    tag: str | None = None,
+    notes_out: Path | None = None,
+    src: Path = EXT_SRC,
+    contract_path: Path = CONTRACT_PATH,
+    changelog_path: Path = CHANGELOG_PATH,
+) -> dict[str, str]:
+    """校验版本与更新日志，双次构建核验确定性并生成带版本号的发行 `.zip` 与 `SHA256SUMS`。"""
+    info = verify_extension(src=src, contract_path=contract_path)
+    version = info["version"]
+    expected_tag = f"v{version}"
+    if tag is not None and tag != expected_tag:
+        msg = f"发行标签 {tag!r} 与扩展清单版本 {expected_tag!r} 不一致"
+        raise ValueError(msg)
+
+    notes = extract_changelog_notes(version, changelog_path)
+    if notes_out is not None:
+        notes_out.parent.mkdir(parents=True, exist_ok=True)
+        notes_out.write_text(notes, encoding="utf-8")
+
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    staging_root = out_dir / ".staging"
+    first = build_extension(staging_root / "first", src=src)
+    second = build_extension(staging_root / "second", src=src)
+
+    asset_hashes: dict[str, str] = {}
+    asset_paths: dict[str, str] = {}
+    for target in TARGETS:
+        first_bytes = first[target].read_bytes()
+        second_bytes = second[target].read_bytes()
+        if first_bytes != second_bytes:
+            msg = f"{target} 构建产物不满足字节级确定性"
+            raise ValueError(msg)
+        asset_name = f"solen-extension-{target}-{version}.zip"
+        dest_zip = out_dir / asset_name
+        dest_zip.write_bytes(first_bytes)
+        asset_hashes[asset_name] = sha256_hex(dest_zip)
+        asset_paths[target] = str(dest_zip)
+
+    shutil.rmtree(staging_root)
+
+    sums_lines = [f"{asset_hashes[name]}  {name}" for name in sorted(asset_hashes)]
+    sums_path = out_dir / "SHA256SUMS"
+    sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+    return {
+        "version": version,
+        "tag": expected_tag,
+        "chromium_zip": asset_paths["chromium"],
+        "firefox_zip": asset_paths["firefox"],
+        "sha256sums": str(sums_path),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """命令行入口：`verify` 与 `build`。"""
     parser = argparse.ArgumentParser(description="Solen 浏览器扩展校验与打包工具")
@@ -325,6 +428,25 @@ def main(argv: list[str] | None = None) -> int:
         default=REPO_ROOT / "dist",
         help="输出目录（默认 dist）",
     )
+    release_p = sub.add_parser("release", help="生成带版本号的确定性发行资产与 SHA256SUMS")
+    release_p.add_argument(
+        "--out",
+        type=Path,
+        default=REPO_ROOT / "dist" / "release",
+        help="发行产物输出目录（默认 dist/release）",
+    )
+    release_p.add_argument(
+        "--tag",
+        type=str,
+        default=None,
+        help="可选：核对 Git 标签（须等于 v<version>）",
+    )
+    release_p.add_argument(
+        "--notes-out",
+        type=Path,
+        default=None,
+        help="可选：将提取自 CHANGELOG.md 的当前版本说明写入该路径",
+    )
     args = parser.parse_args(argv)
 
     if args.cmd == "verify":
@@ -334,6 +456,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "build":
         artifacts = build_extension(args.out)
         sys.stdout.write(json.dumps({k: str(v) for k, v in artifacts.items()}, ensure_ascii=False) + "\n")
+        return 0
+    if args.cmd == "release":
+        rel = package_release(args.out, tag=args.tag, notes_out=args.notes_out)
+        sys.stdout.write(json.dumps(rel, ensure_ascii=False) + "\n")
         return 0
     return 1
 

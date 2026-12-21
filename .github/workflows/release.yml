@@ -1,0 +1,113 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建或发布的版本标签（如 v0.8.0；留空则仅执行全量校验与确定性打包核验）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: solen-extension-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 解析目标版本标签
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          release_tag=""
+          checkout_ref=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            release_tag="$REF_NAME"
+            checkout_ref="refs/tags/${REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            release_tag="$INPUT_TAG"
+            checkout_ref="refs/tags/${INPUT_TAG}"
+          fi
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=${checkout_ref}" >> "$GITHUB_OUTPUT"
+
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.checkout_ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: 安装依赖与 Playwright 双引擎浏览器
+        run: |
+          uv sync
+          uv run --no-sync playwright install --with-deps chromium firefox
+
+      - name: 运行全量质量门（静态检查、单元测试与 Playwright 双引擎 E2E）
+        run: bash scripts/check.sh
+
+      - name: 构建确定性发行包与 SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          tag_args=()
+          if [ -n "$RELEASE_TAG" ]; then
+            tag_args=(--tag "$RELEASE_TAG")
+          fi
+          uv run --no-sync python scripts/browser_ext.py release \
+            --out dist/release \
+            --notes-out "$RUNNER_TEMP/release-notes.md" \
+            "${tag_args[@]}"
+          (cd dist/release && sha256sum -c SHA256SUMS)
+          ls -lh dist/release
+
+      - name: 上传工作流构建产物归档
+        uses: actions/upload-artifact@v4
+        with:
+          name: solen-extension-release-assets
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: 创建或更新公开 GitHub Release
+        if: steps.meta.outputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          title="Solen Browser Extension ${RELEASE_TAG}"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/release/* --clobber
+            gh release edit "$RELEASE_TAG" \
+              --draft=false \
+              --prerelease=false \
+              --title "$title" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/release/* \
+              --verify-tag \
+              --title "$title" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
