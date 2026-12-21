@@ -2,6 +2,15 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.0.0] - 2026-12-21
+
+Solen 浏览器扩展正式面向 Chrome Web Store、Microsoft Edge Add-ons 与 Firefox Add-ons (AMO) 三家官方商店发布的首个正式版本，继续保持双端固定扩展 ID（Chromium `pmollacndcnpihhfnhlmakahlehhinhg`、Firefox `browser-extension@solenapp.org`）与 `>= 0.7.1` 桌面端向后兼容。
+
+### 商店首发与官方签名自动更新
+
+- 完整接入 Mozilla AMO API v5 自托管官方签名 `.xpi` 与 `updates.json` 自动更新清单（[#4](https://github.com/solen-app/extension/issues/4)、[#11](https://github.com/solen-app/extension/pull/11)），并新增 AMO 公开商店（`listed`）一键提审流程（[#14](https://github.com/solen-app/extension/pull/14)）。
+- 在 `store/` 目录版本化维护 Chrome / Edge / Firefox 三家商店的简体中文、繁體中文与 English 物料、逐项权限最小化审查说明、独立隐私政策与 Playwright 标准尺寸展示图，全部纳入 `scripts/check.sh` 自动化校验（[#5](https://github.com/solen-app/extension/issues/5)、[#12](https://github.com/solen-app/extension/pull/12)）。
+
 ## [0.8.0] - 2026-12-21
 
 自 `0.8.0` 起，Solen 浏览器扩展由独立仓库 [`solen-app/extension`](https://github.com/solen-app/extension) 维护与发布，采用独立语义化版本节奏。本版本保持固定扩展 ID（Chromium `pmollacndcnpihhfnhlmakahlehhinhg`、Firefox `browser-extension@solenapp.org`）与最低宿主兼容线 `0.7.1` 不变，连接已发版旧桌面端时按握手能力自动平滑降级。

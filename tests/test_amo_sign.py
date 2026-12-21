@@ -372,7 +372,8 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
         redirect_download_to_cdn=True,
     )
     rel_dir = tmp_path / "release"
-    browser_ext.package_release(rel_dir, tag="v0.8.0")
+    ver = browser_ext.verify_extension()["version"]
+    browser_ext.package_release(rel_dir, tag=f"v{ver}")
     sums_path = rel_dir / "SHA256SUMS"
 
     prev_updates = tmp_path / "prev_updates.json"
@@ -412,7 +413,7 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
         )
 
     assert state.uploaded_channel == "unlisted"
-    assert state.uploaded_filename == "solen-extension-firefox-unlisted-0.8.0.zip"
+    assert state.uploaded_filename == f"solen-extension-firefox-unlisted-{ver}.zip"
     assert state.put_addon_id == "browser-extension%40solenapp.org"
     assert state.put_payload == {"version": {"upload": "upload-uuid-080"}}
     assert state.validation_polls == 2
@@ -421,17 +422,17 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
     # 跨源重定向至模拟 CDN 时严禁携带 AMO JWT Authorization 头
     assert state.cdn_saw_authorization_header is False
 
-    assert res.xpi_path == rel_dir / "solen-extension-firefox-0.8.0.xpi"
+    assert res.xpi_path == rel_dir / f"solen-extension-firefox-{ver}.xpi"
     assert res.xpi_path.is_file()
     assert res.xpi_sha256 == browser_ext.sha256_hex(res.xpi_path)
-    assert res.update_link == "https://solenapp.org/extensions/solen-extension-firefox-0.8.0.xpi"
+    assert res.update_link == f"https://solenapp.org/extensions/solen-extension-firefox-{ver}.xpi"
 
     updates_doc = json.loads(res.updates_json_path.read_text(encoding="utf-8"))
     updates_list = updates_doc["addons"]["browser-extension@solenapp.org"]["updates"]
-    assert [u["version"] for u in updates_list] == ["0.7.5", "0.8.0"]
+    assert [u["version"] for u in updates_list] == ["0.7.5", ver]
     assert updates_list[1] == {
-        "version": "0.8.0",
-        "update_link": "https://solenapp.org/extensions/solen-extension-firefox-0.8.0.xpi",
+        "version": ver,
+        "update_link": f"https://solenapp.org/extensions/solen-extension-firefox-{ver}.xpi",
         "update_hash": f"sha256:{res.xpi_sha256}",
         "applications": {"gecko": {"strict_min_version": "115.0"}},
     }
@@ -440,12 +441,12 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
         line.split("  ", 1)[::-1] for line in sums_path.read_text(encoding="utf-8").splitlines() if line.strip()
     )
     assert sorted(sums_entries) == [
-        "solen-extension-chromium-0.8.0.zip",
-        "solen-extension-firefox-0.8.0.xpi",
-        "solen-extension-firefox-0.8.0.zip",
+        f"solen-extension-chromium-{ver}.zip",
+        f"solen-extension-firefox-{ver}.xpi",
+        f"solen-extension-firefox-{ver}.zip",
         "updates.json",
     ]
-    assert sums_entries["solen-extension-firefox-0.8.0.xpi"] == res.xpi_sha256
+    assert sums_entries[f"solen-extension-firefox-{ver}.xpi"] == res.xpi_sha256
 
     # 离线物理隔离 Git bare 远端测试 sync_site_checkout（严格禁用系统/全局凭据助手，仅触碰 tmp_path）
     isolated_gitconfig = tmp_path / "isolated.gitconfig"
@@ -479,18 +480,18 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
     sync_first = amo_sign.sync_site_checkout(
         site_dir=site_work,
         xpi_path=res.xpi_path,
-        version="0.8.0",
+        version=ver,
         commit=True,
         push=True,
         git_env=git_env,
     )
     assert sync_first["changed"] is True
-    assert sync_first["branch"] == "chore/firefox-xpi-v0.8.0"
+    assert sync_first["branch"] == f"chore/firefox-xpi-v{ver}"
     assert len(sync_first["commit"]) == 40
 
     # 验证本地 bare 远端已收到新分支，且再次同步同一签名包为幂等无空提交
     remote_ref = subprocess.run(
-        ["git", "--git-dir", str(bare_remote), "rev-parse", "refs/heads/chore/firefox-xpi-v0.8.0"],
+        ["git", "--git-dir", str(bare_remote), "rev-parse", f"refs/heads/chore/firefox-xpi-v{ver}"],
         env=git_env,
         capture_output=True,
         text=True,
@@ -501,7 +502,7 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
     sync_second = amo_sign.sync_site_checkout(
         site_dir=site_work,
         xpi_path=res.xpi_path,
-        version="0.8.0",
+        version=ver,
         commit=True,
         push=True,
         git_env=git_env,
@@ -518,7 +519,7 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
     sync_shallow = amo_sign.sync_site_checkout(
         site_dir=shallow_work,
         xpi_path=res.xpi_path,
-        version="0.8.0",
+        version=ver,
         commit=True,
         push=True,
         git_env=git_env,
