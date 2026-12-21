@@ -92,6 +92,7 @@ jobs:
         id: amo
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          WORKFLOW_SHA: ${{ github.sha }}
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
@@ -100,8 +101,15 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          amo_script="scripts/amo_sign.py"
+          if [ ! -f "$amo_script" ]; then
+            git fetch --depth=1 origin "$WORKFLOW_SHA"
+            git show "${WORKFLOW_SHA}:scripts/amo_sign.py" > "$RUNNER_TEMP/amo_sign.py"
+            amo_script="$RUNNER_TEMP/amo_sign.py"
+          fi
+          echo "amo_script=${amo_script}" >> "$GITHUB_OUTPUT"
           existing_args=()
-          http_code="$(curl --http1.1 -sS -o "$RUNNER_TEMP/existing-updates.json" -w "%{http_code}" https://solenapp.org/extensions/updates.json)"
+          http_code="$(curl --http1.1 -sSL -o "$RUNNER_TEMP/existing-updates.json" -w "%{http_code}" https://solenapp.org/extensions/updates.json)"
           if [ "$http_code" = "200" ]; then
             existing_args=(--existing-updates "$RUNNER_TEMP/existing-updates.json")
           elif [ "$http_code" = "404" ]; then
@@ -110,7 +118,7 @@ jobs:
             echo "::error title=拉取历史 updates.json 失败::https://solenapp.org/extensions/updates.json 返回 HTTP ${http_code}，为防止截断历史升级条目已中止构建。"
             exit 1
           fi
-          uv run --no-sync python scripts/amo_sign.py sign \
+          PYTHONPATH=scripts uv run --no-sync python "$amo_script" sign \
             --out dist/release \
             --sha256sums dist/release/SHA256SUMS \
             "${existing_args[@]}"
@@ -150,6 +158,7 @@ jobs:
         if: steps.meta.outputs.release_tag != '' && steps.amo.outputs.signed == 'true'
         env:
           VERSION: ${{ steps.pkg.outputs.version }}
+          AMO_SCRIPT: ${{ steps.amo.outputs.amo_script }}
           SITE_SYNC_TOKEN: ${{ secrets.SITE_SYNC_TOKEN }}
         run: |
           if [ -z "$SITE_SYNC_TOKEN" ]; then
@@ -162,7 +171,7 @@ jobs:
           GH_TOKEN="$SITE_SYNC_TOKEN" gh repo clone solen-app/site "$site_dir" -- --depth=1
           git -C "$site_dir" config user.name "github-actions[bot]"
           git -C "$site_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          sync_json="$(GH_TOKEN="$SITE_SYNC_TOKEN" uv run --no-sync python scripts/amo_sign.py sync-site \
+          sync_json="$(PYTHONPATH=scripts GH_TOKEN="$SITE_SYNC_TOKEN" uv run --no-sync python "$AMO_SCRIPT" sync-site \
             --site-dir "$site_dir" \
             --xpi "dist/release/solen-extension-firefox-${VERSION}.xpi" \
             --version "$VERSION" \
