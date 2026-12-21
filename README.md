@@ -24,6 +24,12 @@ uv run --no-sync python scripts/browser_ext.py verify --solen-core ../solen
 - `chromium/` 与 `solen-extension-chromium.zip`
 - `firefox/` 与 `solen-extension-firefox.zip`
 
+构建带版本号的确定性 GitHub Release 产物与 `SHA256SUMS`：
+
+```bash
+uv run --no-sync python scripts/browser_ext.py release --out dist/release --tag v0.8.0
+```
+
 ## 许可证
 
 [MIT License](LICENSE)

@@ -1,0 +1,23 @@
+# 更新日志
+
+面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
+
+## [0.8.0] - 2026-12-21
+
+自 `0.8.0` 起，Solen 浏览器扩展由独立仓库 [`solen-app/extension`](https://github.com/solen-app/extension) 维护与发布，采用独立语义化版本节奏。本版本保持固定扩展 ID（Chromium `pmollacndcnpihhfnhlmakahlehhinhg`、Firefox `browser-extension@solenapp.org`）与最低宿主兼容线 `0.7.1` 不变，连接已发版旧桌面端时按握手能力自动平滑降级。
+
+### 站点授权 Cookie 与流清单透传
+
+- 新增 Native Messaging 协议 v2 双向能力协商，支持桌面端按需请求目标站点的普通窗口登录态 Cookie（[#1](https://github.com/solen-app/extension/issues/1)、[#7](https://github.com/solen-app/extension/pull/7)）。
+- 首次读取某注册域（`eTLD+1`）前须经用户在扩展弹窗中明确授权（支持「仅本次」「允许此网站」「拒绝」，并可随时单站或一键全部撤销）；严格仅查询普通默认 Cookie Store，物理隔离无痕/私密窗口与 Firefox 多账号容器，拦截公共后缀跨租户授权及 HTTPS 到 HTTP 的明文降级请求，使桌面端解析插件无需声明 `browser-cookies` 即可留在操作系统沙盒内运行。
+- 交接网页嗅探到的非 DRM HLS / DASH 流时，在单帧预算内可选附带浏览器内存中已捕获的播放列表上下文（`streamManifest`），避免单次消费签名链接在桌面端二次探测时失效。
+
+### 视频悬浮条清晰度直选与办公站点默认静默
+
+- 页面 `<video>` 右上角 Shadow DOM 悬浮操作条在识别出多档清晰度时，支持下拉直接选定目标清晰度一键发送至 Solen 下载，自动区分音视频合流子清单直下与分离音轨主清单画质提示（[#2](https://github.com/solen-app/extension/issues/2)、[#8](https://github.com/solen-app/extension/pull/8)）。
+- 内置在线会议、协同文档、云桌面、网页邮箱与在线剪辑等高频非下载域名默认静默名单（支持在扩展弹窗中按站点手动开启；无痕窗口下的站点开关仅驻留内存、绝不落盘），并在全屏与画中画模式下自动隐藏，不遮挡原生播放控件。
+
+### 桌面端四态诊断引导与双引擎自动化测试
+
+- 扩展先于桌面端安装或连接未就绪时，弹窗精准区分并引导四类状态：未安装 Solen 桌面端（提供对应操作系统安装包直达入口）、桌面端已安装但未运行、Windows 便携版尚未执行首次宿主注册、桌面端或扩展版本低于最低兼容线；所有外部引导链接严格锁定 `https://solenapp.org` 官方 HTTPS 白名单（[#3](https://github.com/solen-app/extension/issues/3)、[#9](https://github.com/solen-app/extension/pull/9)）。
+- CI 接入 Playwright 无头 Chromium 与 Firefox 双引擎端到端测试，覆盖四态未就绪诊断弹窗、closed Shadow DOM 视频悬浮条交互与全屏隐藏、跨源链接采集、流清单透传及站点 Cookie 授权闭环。

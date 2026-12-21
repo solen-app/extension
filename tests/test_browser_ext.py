@@ -9,6 +9,8 @@ import subprocess
 import zipfile
 from pathlib import Path
 
+import pytest
+
 import browser_ext
 
 
@@ -17,9 +19,45 @@ def test_verify_extension_matches_contract_and_locales() -> None:
     core_dir = Path(core_env) if core_env else None
     info = browser_ext.verify_extension(solen_core=core_dir)
     assert info["version"] == "0.8.0"
+    assert info["min_host_version"] == "0.7.1"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
     assert info["native_host"] == "org.solenapp.solen"
+
+
+def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_path: Path) -> None:
+    rel_dir = tmp_path / "release"
+    notes_file = tmp_path / "notes.md"
+    result = browser_ext.package_release(rel_dir, tag="v0.8.0", notes_out=notes_file)
+
+    assert result["version"] == "0.8.0"
+    assert result["tag"] == "v0.8.0"
+    produced_files = sorted(p.name for p in rel_dir.iterdir())
+    assert produced_files == [
+        "SHA256SUMS",
+        "solen-extension-chromium-0.8.0.zip",
+        "solen-extension-firefox-0.8.0.zip",
+    ]
+
+    sums_lines = (rel_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    assert len(sums_lines) == 2
+    for line in sums_lines:
+        digest, filename = line.split("  ", 1)
+        assert len(digest) == 64
+        assert digest == browser_ext.sha256_hex(rel_dir / filename)
+
+    notes_text = notes_file.read_text(encoding="utf-8")
+    assert "站点授权 Cookie" in notes_text
+    assert "清晰度直选" in notes_text
+    assert "四态诊断引导" in notes_text
+
+    with pytest.raises(ValueError, match="不一致"):
+        browser_ext.package_release(tmp_path / "bad_tag", tag="v0.7.5")
+
+    bad_changelog = tmp_path / "empty_changelog.md"
+    bad_changelog.write_text("# 更新日志\n\n## [0.7.5] - 2026-12-19\n\n- 旧记录\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="未找到版本章节"):
+        browser_ext.package_release(tmp_path / "missing_notes", changelog_path=bad_changelog)
 
 
 def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_path: Path) -> None:
