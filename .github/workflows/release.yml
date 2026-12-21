@@ -97,6 +97,8 @@ jobs:
         id: amo
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUBLISH_AMO_LISTED: ${{ inputs.publish_amo_listed }}
           WORKFLOW_SHA: ${{ github.sha }}
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
@@ -113,6 +115,11 @@ jobs:
             amo_script="$RUNNER_TEMP/amo_sign.py"
           fi
           echo "amo_script=${amo_script}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH_AMO_LISTED" = "true" ]; then
+            echo "::notice title=公开商店提审模式::已启用 publish_amo_listed=true，跳过 unlisted 自托管签名以避免与同版本号 listed 提审冲突。"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           existing_args=()
           http_code="$(curl --http1.1 -sSL -o "$RUNNER_TEMP/existing-updates.json" -w "%{http_code}" https://solenapp.org/extensions/updates.json)"
           if [ "$http_code" = "200" ]; then
@@ -198,7 +205,7 @@ jobs:
           fi
 
       - name: 向 Mozilla AMO 公开商店目录提交 listed 审核（按需启用）
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_amo_listed == true && steps.meta.outputs.release_tag != ''
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_amo_listed == true
         env:
           AMO_SCRIPT: ${{ steps.amo.outputs.amo_script }}
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}

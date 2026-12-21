@@ -2,6 +2,13 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.0.1] - 2026-12-21
+
+### 商店发行包与 AMO 公开目录提审增强
+
+- `scripts/browser_ext.py` 确定性构建与发行流水线新增 `solen-extension-chromium-store-<version>.zip`（自动剥离 `manifest.json` 中的 `key` 字段，直接适配 Chrome Web Store 与 Microsoft Edge Add-ons 商店上传要求），同时继续保留带确定性公钥的离线解压包 `solen-extension-chromium-<version>.zip`。
+- 加固 `release.yml` 在 `publish_amo_listed=true` 补提 Firefox 公开商店审核时的幂等保护，自动跳过已签出的自托管 `.xpi` 避免重复提交冲突，并用本版本正式提交 Mozilla AMO 公开商店（`listed`）审核。
+
 ## [1.0.0] - 2026-12-21
 
 Solen 浏览器扩展正式面向 Chrome Web Store、Microsoft Edge Add-ons 与 Firefox Add-ons (AMO) 三家官方商店发布的首个正式版本，继续保持双端固定扩展 ID（Chromium `pmollacndcnpihhfnhlmakahlehhinhg`、Firefox `browser-extension@solenapp.org`）与 `>= 0.7.1` 桌面端向后兼容。
