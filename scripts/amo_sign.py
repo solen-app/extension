@@ -380,6 +380,18 @@ class SignedXpiResult:
     version_id: str
 
 
+@dataclass(frozen=True)
+class ListedSubmissionResult:
+    """单次 AMO 公开商店（`listed`）版本提审结果。"""
+
+    addon_id: str
+    version: str
+    upload_uuid: str
+    version_id: str
+    edit_url: str
+    status: str
+
+
 class AmoV5Client:
     """Mozilla Add-ons Server API v5 客户端。"""
 
@@ -563,6 +575,33 @@ class AmoV5Client:
         version_obj = data.get("latest_unlisted_version") or data.get("version") or data.get("current_version")
         if not isinstance(version_obj, dict) or version_obj.get("id") is None:
             msg = f"AMO 版本提交响应缺少 version.id：{data!r}"
+            raise AmoApiError(200, msg)
+        return cast("dict[str, Any]", version_obj)
+
+    def submit_listed_version(
+        self,
+        addon_id: str,
+        upload_uuid: str,
+        *,
+        listing_metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        """调用 `PUT /api/v5/addons/addon/<addon_id>/` 提交公开商店（`listed`）版本与多语言元数据。"""
+        encoded_id = urllib.parse.quote(addon_id, safe="")
+        addon_url = urllib.parse.urljoin(self._addons_base, f"addon/{encoded_id}/")
+        body_obj = dict(listing_metadata)
+        version_meta = dict(cast("dict[str, Any]", body_obj.get("version") or {}))
+        version_meta["upload"] = upload_uuid
+        body_obj["version"] = version_meta
+        payload = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        data = self._request_json(
+            addon_url,
+            method="PUT",
+            body=payload,
+            content_type="application/json",
+        )
+        version_obj = data.get("version") or data.get("current_version") or data.get("latest_unlisted_version")
+        if not isinstance(version_obj, dict) or version_obj.get("id") is None:
+            msg = f"AMO listed 版本提交响应缺少 version.id：{data!r}"
             raise AmoApiError(200, msg)
         return cast("dict[str, Any]", version_obj)
 
@@ -840,6 +879,103 @@ def sign_unlisted_firefox_release(
     )
 
 
+def build_amo_listed_metadata(store_dir: Path | None = None) -> dict[str, Any]:
+    """从 `store/listings.json`、`store/PRIVACY.md` 与 `store/PERMISSIONS_REVIEW.md` 组装 AMO `listed` 元数据。"""
+    resolved_store = store_dir if store_dir is not None else browser_ext.REPO_ROOT / "store"
+    listings_path = resolved_store / "listings.json"
+    listings = json.loads(listings_path.read_text(encoding="utf-8"))
+    if not isinstance(listings, dict):
+        msg = f"{listings_path} 顶层必须是 JSON 对象"
+        raise TypeError(msg)
+    listings_map = cast("dict[str, Any]", listings)
+    locales_map = cast("dict[str, Any]", listings_map["locales"])
+    urls_map = cast("dict[str, Any]", listings_map["urls"])
+    amo_cfg = cast("dict[str, Any]", cast("dict[str, Any]", listings_map["stores"])["firefox_amo"])
+    categories = [str(c) for c in cast("list[object]", amo_cfg["categories"])]
+
+    en_loc = cast("dict[str, Any]", locales_map["en"])
+    zh_cn_loc = cast("dict[str, Any]", locales_map["zh-CN"])
+    zh_tw_loc = cast("dict[str, Any]", locales_map["zh-TW"])
+
+    privacy_text = (resolved_store / "PRIVACY.md").read_text(encoding="utf-8").strip()
+    review_notes = (resolved_store / "PERMISSIONS_REVIEW.md").read_text(encoding="utf-8").strip()
+
+    return {
+        "categories": {"firefox": categories},
+        "default_locale": "en-US",
+        "name": {
+            "en-US": str(en_loc["title"]),
+            "zh-CN": str(zh_cn_loc["title"]),
+            "zh-TW": str(zh_tw_loc["title"]),
+        },
+        "summary": {
+            "en-US": str(en_loc["short_description"]),
+            "zh-CN": str(zh_cn_loc["short_description"]),
+            "zh-TW": str(zh_tw_loc["short_description"]),
+        },
+        "description": {
+            "en-US": str(en_loc["description"]),
+            "zh-CN": str(zh_cn_loc["description"]),
+            "zh-TW": str(zh_tw_loc["description"]),
+        },
+        "homepage": {"en-US": str(urls_map["homepage"])},
+        "support_url": {"en-US": str(urls_map["support"])},
+        "privacy_policy": {
+            "en-US": privacy_text,
+            "zh-CN": privacy_text,
+            "zh-TW": privacy_text,
+        },
+        "version": {
+            "license": "MIT",
+            "approval_notes": review_notes,
+        },
+    }
+
+
+def publish_listed_firefox_release(
+    *,
+    client: AmoV5Client,
+    store_dir: Path | None = None,
+    src: Path = browser_ext.EXT_SRC,
+    contract_path: Path = browser_ext.CONTRACT_PATH,
+) -> ListedSubmissionResult:
+    """构建不含 `update_url` 的确定性 Firefox 公开商店包并提交至 Mozilla AMO `listed` 审核队列。"""
+    info = browser_ext.verify_extension(src=src, contract_path=contract_path)
+    version = info["version"]
+    addon_id = info["firefox_id"]
+    listing_metadata = build_amo_listed_metadata(store_dir)
+
+    with tempfile.TemporaryDirectory(prefix="solen-amo-listed-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        artifacts = browser_ext.build_extension(tmp_dir, src=src)
+        listed_zip = artifacts["firefox"]
+        with zipfile.ZipFile(listed_zip, "r") as zf:
+            manifest_obj = json.loads(zf.read("manifest.json").decode("utf-8"))
+        gecko = (manifest_obj.get("browser_specific_settings") or {}).get("gecko") or {}
+        if "update_url" in gecko:
+            msg = "公开商店（listed）Firefox 包不允许包含 browser_specific_settings.gecko.update_url"
+            raise AmoError(msg)
+
+        initial_upload = client.upload_package(listed_zip, channel="listed")
+        upload_uuid = client.wait_for_validation(initial_upload)
+        version_obj = client.submit_listed_version(
+            addon_id,
+            upload_uuid,
+            listing_metadata=listing_metadata,
+        )
+
+    file_obj = version_obj.get("file")
+    status = str(cast("dict[str, Any]", file_obj).get("status") or "unreviewed") if isinstance(file_obj, dict) else ""
+    return ListedSubmissionResult(
+        addon_id=addon_id,
+        version=version,
+        upload_uuid=upload_uuid,
+        version_id=str(version_obj["id"]),
+        edit_url=str(version_obj.get("edit_url") or ""),
+        status=status or "unreviewed",
+    )
+
+
 def _run_git(cwd: Path, args: list[str], *, env: dict[str, str] | None = None) -> str:
     proc = subprocess.run(
         ["git", *args],
@@ -1030,6 +1166,21 @@ def main(argv: list[str] | None = None) -> int:
     sync_p.add_argument("--push", action="store_true", help="提交并推送至指定远端")
     sync_p.add_argument("--remote", type=str, default="origin", help="Git 远端名称（默认 origin）")
 
+    listed_p = sub.add_parser("publish-listed", help="将公开商店 Firefox 包与 store/ 三语元数据提交至 AMO listed 审核")
+    listed_p.add_argument(
+        "--amo-base-url",
+        type=str,
+        default=os.environ.get("AMO_BASE_URL", DEFAULT_AMO_BASE_URL),
+        help="AMO API v5 根地址",
+    )
+    listed_p.add_argument(
+        "--store-dir",
+        type=Path,
+        default=browser_ext.REPO_ROOT / "store",
+        help="商店元数据目录（默认 store/）",
+    )
+    listed_p.add_argument("--validation-timeout", type=float, default=300.0, help="静态校验轮询超时秒数")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "sign":
@@ -1081,6 +1232,35 @@ def main(argv: list[str] | None = None) -> int:
             remote=args.remote,
         )
         sys.stdout.write(json.dumps(sync_res, ensure_ascii=False) + "\n")
+        return 0
+
+    if args.cmd == "publish-listed":
+        issuer = os.environ.get("AMO_JWT_ISSUER", "").strip()
+        secret = os.environ.get("AMO_JWT_SECRET", "").strip()
+        if not issuer or not secret:
+            sys.stderr.write("缺少环境变量 AMO_JWT_ISSUER 或 AMO_JWT_SECRET\n")
+            return 2
+        client = AmoV5Client(
+            issuer=issuer,
+            secret=secret,
+            base_url=args.amo_base_url,
+            validation_timeout_sec=args.validation_timeout,
+        )
+        listed_res = publish_listed_firefox_release(client=client, store_dir=args.store_dir)
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "addon_id": listed_res.addon_id,
+                    "version": listed_res.version,
+                    "upload_uuid": listed_res.upload_uuid,
+                    "version_id": listed_res.version_id,
+                    "edit_url": listed_res.edit_url,
+                    "status": listed_res.status,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
         return 0
 
     return 1

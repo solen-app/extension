@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要构建或发布的版本标签（如 v0.8.0；留空则仅执行全量校验与确定性打包核验）"
+        description: "要构建或发布的版本标签（如 v1.0.0；留空则仅执行全量校验与确定性打包核验）"
         required: false
         type: string
+      publish_amo_listed:
+        description: "同时向 Mozilla AMO 公开商店目录（listed）提交当前版本审核（需已配置 AMO_JWT_*）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -191,3 +196,17 @@ jobs:
                 --body "由 \`solen-app/extension\` \`v${VERSION}\` 发布流水线自动同步 Mozilla 官方签名 \`.xpi\` 与 \`public/extensions/updates.json\`。"
             fi
           fi
+
+      - name: 向 Mozilla AMO 公开商店目录提交 listed 审核（按需启用）
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_amo_listed == true && steps.meta.outputs.release_tag != ''
+        env:
+          AMO_SCRIPT: ${{ steps.amo.outputs.amo_script }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
+            echo "::error title=缺少 AMO 密钥::启用 publish_amo_listed 时必须配置 AMO_JWT_ISSUER 与 AMO_JWT_SECRET。"
+            exit 1
+          fi
+          script_path="${AMO_SCRIPT:-scripts/amo_sign.py}"
+          PYTHONPATH=scripts uv run --no-sync python "$script_path" publish-listed --store-dir store

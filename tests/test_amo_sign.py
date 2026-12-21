@@ -627,3 +627,34 @@ def test_amo_sign_error_propagation_on_validation_rejection_and_hash_mismatch(tm
         with pytest.raises(amo_sign.AmoApiError) as exc_info:
             amo_sign.sign_unlisted_firefox_release(tmp_path / "out_auth", client=bad_client)
         assert exc_info.value.status == 401
+
+
+def test_publish_listed_firefox_release_uploads_without_update_url_and_sends_metadata() -> None:
+    state = MockAmoState(
+        validation_polls_before_ready=1,
+        use_latest_unlisted_version_key=False,
+    )
+    with run_mock_amo_servers(state) as base_url:
+        client = amo_sign.AmoV5Client(
+            issuer=state.issuer,
+            secret=state.secret,
+            base_url=base_url,
+            poll_initial_sec=0.01,
+        )
+        res = amo_sign.publish_listed_firefox_release(client=client)
+
+    assert state.uploaded_channel == "listed"
+    with zipfile.ZipFile(io.BytesIO(state.uploaded_zip_bytes), "r") as zf:
+        uploaded_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    assert "update_url" not in uploaded_manifest["browser_specific_settings"]["gecko"]
+
+    assert state.put_addon_id == "browser-extension%40solenapp.org"
+    assert state.put_payload["categories"] == {"firefox": ["download-management", "photos-music-videos"]}
+    assert set(state.put_payload["name"].keys()) == {"en-US", "zh-CN", "zh-TW"}
+    assert set(state.put_payload["summary"].keys()) == {"en-US", "zh-CN", "zh-TW"}
+    assert state.put_payload["version"]["upload"] == "upload-uuid-080"
+    assert state.put_payload["version"]["license"] == "MIT"
+    assert "org.solenapp.solen" in state.put_payload["version"]["approval_notes"]
+    assert res.addon_id == "browser-extension@solenapp.org"
+    assert res.version_id == "ver-8001"
+    assert res.status == "unreviewed"

@@ -37,6 +37,8 @@ uv run --no-sync python scripts/browser_ext.py release --out dist/release --tag 
 ```bash
 AMO_JWT_ISSUER="user:..." AMO_JWT_SECRET="..." \
   uv run --no-sync python scripts/amo_sign.py sign --out dist/release --sha256sums dist/release/SHA256SUMS
+AMO_JWT_ISSUER="user:..." AMO_JWT_SECRET="..." \
+  uv run --no-sync python scripts/amo_sign.py publish-listed --store-dir store
 ```
 
 ## 商店提审物料与展示图（Chrome / Edge / Firefox AMO）
