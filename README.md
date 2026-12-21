@@ -30,6 +30,15 @@ uv run --no-sync python scripts/browser_ext.py verify --solen-core ../solen
 uv run --no-sync python scripts/browser_ext.py release --out dist/release --tag v0.8.0
 ```
 
+## Firefox 自托管官方签名（Mozilla AMO API v5）
+
+配置环境变量 `AMO_JWT_ISSUER` 与 `AMO_JWT_SECRET` 后，可自动构建携带 `https://solenapp.org/extensions/updates.json` 更新清单的 `unlisted` 包、调用 Mozilla Add-ons API v5 完成官方签名校验并输出 `solen-extension-firefox-<version>.xpi` 与 `updates.json`：
+
+```bash
+AMO_JWT_ISSUER="user:..." AMO_JWT_SECRET="..." \
+  uv run --no-sync python scripts/amo_sign.py sign --out dist/release --sha256sums dist/release/SHA256SUMS
+```
+
 ## 许可证
 
 [MIT License](LICENSE)

@@ -70,6 +70,7 @@ jobs:
         run: bash scripts/check.sh
 
       - name: 构建确定性发行包与 SHA256SUMS
+        id: pkg
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
         run: |
@@ -77,12 +78,39 @@ jobs:
           if [ -n "$RELEASE_TAG" ]; then
             tag_args=(--tag "$RELEASE_TAG")
           fi
-          uv run --no-sync python scripts/browser_ext.py release \
+          pkg_json="$(uv run --no-sync python scripts/browser_ext.py release \
             --out dist/release \
             --notes-out "$RUNNER_TEMP/release-notes.md" \
-            "${tag_args[@]}"
+            "${tag_args[@]}")"
+          echo "$pkg_json"
+          version="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$pkg_json")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
           (cd dist/release && sha256sum -c SHA256SUMS)
           ls -lh dist/release
+
+      - name: Mozilla AMO 官方签名 .xpi 与 updates.json 生成（按需启用）
+        id: amo
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
+            echo "::warning title=未配置 Mozilla AMO 签名密钥::尚未设置 AMO_JWT_ISSUER 与 AMO_JWT_SECRET Secrets，本次跳过 Firefox 自托管 .xpi 签名（双端确定性 ZIP 正常发布）。配置密钥后可通过 workflow_dispatch 输入对应 tag 一键补签并附加 .xpi 与 updates.json。"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          existing_args=()
+          if curl --http1.1 -fsSL https://solenapp.org/extensions/updates.json -o "$RUNNER_TEMP/existing-updates.json" 2>/dev/null; then
+            existing_args=(--existing-updates "$RUNNER_TEMP/existing-updates.json")
+          fi
+          uv run --no-sync python scripts/amo_sign.py sign \
+            --out dist/release \
+            --sha256sums dist/release/SHA256SUMS \
+            "${existing_args[@]}"
+          (cd dist/release && sha256sum -c SHA256SUMS)
+          ls -lh dist/release
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传工作流构建产物归档
         uses: actions/upload-artifact@v4
@@ -110,4 +138,40 @@ jobs:
               --verify-tag \
               --title "$title" \
               --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+
+      - name: 向 solen-app/site 同步已签名 .xpi 与 updates.json（配置 SITE_SYNC_TOKEN 时）
+        if: steps.meta.outputs.release_tag != '' && steps.amo.outputs.signed == 'true'
+        env:
+          VERSION: ${{ steps.pkg.outputs.version }}
+          SITE_SYNC_TOKEN: ${{ secrets.SITE_SYNC_TOKEN }}
+        run: |
+          if [ -z "$SITE_SYNC_TOKEN" ]; then
+            echo "::notice title=跳过官网自动同步 PR::未配置 SITE_SYNC_TOKEN，已签名 .xpi 与 updates.json 已上传至 GitHub Release。"
+            exit 0
+          fi
+          site_dir="$RUNNER_TEMP/solen-site"
+          rm -rf "$site_dir"
+          GH_TOKEN="$SITE_SYNC_TOKEN" gh repo clone solen-app/site "$site_dir" -- --depth=1
+          git -C "$site_dir" config user.name "github-actions[bot]"
+          git -C "$site_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          sync_json="$(uv run --no-sync python scripts/amo_sign.py sync-site \
+            --site-dir "$site_dir" \
+            --xpi "dist/release/solen-extension-firefox-${VERSION}.xpi" \
+            --version "$VERSION" \
+            --commit \
+            --push)"
+          echo "$sync_json"
+          changed="$(python3 -c 'import json,sys; print("true" if json.loads(sys.argv[1])["changed"] else "false")' "$sync_json")"
+          branch="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["branch"])' "$sync_json")"
+          if [ "$changed" = "true" ]; then
+            existing_pr="$(GH_TOKEN="$SITE_SYNC_TOKEN" gh pr list --repo solen-app/site --head "$branch" --state open --json number --jq '.[0].number // empty')"
+            if [ -z "$existing_pr" ]; then
+              GH_TOKEN="$SITE_SYNC_TOKEN" gh pr create \
+                --repo solen-app/site \
+                --base main \
+                --head "$branch" \
+                --title "chore: 同步 Firefox 官方签名扩展 v${VERSION} 与 updates.json" \
+                --body "由 \`solen-app/extension\` \`v${VERSION}\` 发布流水线自动同步 Mozilla 官方签名 \`.xpi\` 与 \`public/extensions/updates.json\`。"
+            fi
           fi
