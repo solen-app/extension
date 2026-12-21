@@ -657,6 +657,7 @@ def test_publish_listed_firefox_release_uploads_without_update_url_and_sends_met
     assert state.put_payload["version"]["upload"] == "upload-uuid-080"
     assert state.put_payload["version"]["license"] == "MIT"
     assert "org.solenapp.solen" in state.put_payload["version"]["approval_notes"]
+    assert len(state.put_payload["version"]["approval_notes"]) <= 3000
     assert res.addon_id == "browser-extension@solenapp.org"
     assert res.version_id == "ver-8001"
     assert res.status == "unreviewed"

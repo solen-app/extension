@@ -898,7 +898,22 @@ def build_amo_listed_metadata(store_dir: Path | None = None) -> dict[str, Any]:
     zh_tw_loc = cast("dict[str, Any]", locales_map["zh-TW"])
 
     privacy_text = (resolved_store / "PRIVACY.md").read_text(encoding="utf-8").strip()
-    review_notes = (resolved_store / "PERMISSIONS_REVIEW.md").read_text(encoding="utf-8").strip()
+    approval_notes = (
+        "Solen Browser Extension (open source, MIT): https://github.com/solen-app/extension\n"
+        "Full permission audit: https://github.com/solen-app/extension/blob/main/store/PERMISSIONS_REVIEW.md\n\n"
+        "No remotely hosted code, no minification/obfuscation, and zero telemetry.\n"
+        "All source files are directly readable in the submitted package.\n\n"
+        "Quick Verification (without desktop app):\n"
+        "1. Click the toolbar icon -> popup detects missing Native Messaging host (org.solenapp.solen) "
+        "and displays the not-installed guidance card.\n"
+        "2. Regular browser downloads remain completely unaffected when Solen is not installed/running.\n"
+        "3. Open any non-DRM HTML5 <video> page to inspect the Shadow DOM floating bar and popup media list.\n\n"
+        "Full Verification (with Solen desktop app):\n"
+        "1. Install Solen from https://solenapp.org/download (or https://github.com/solen-app/solen/releases).\n"
+        "2. Launch Solen -> automatically registers Native Messaging host org.solenapp.solen.\n"
+        "3. Refresh popup -> status becomes Connected; test GET download takeover, right-click batch links, "
+        "and normal-window-only per-site cookie authorization (private/incognito windows are never accessed)."
+    )
 
     return {
         "categories": {"firefox": categories},
@@ -927,7 +942,7 @@ def build_amo_listed_metadata(store_dir: Path | None = None) -> dict[str, Any]:
         },
         "version": {
             "license": "MIT",
-            "approval_notes": review_notes,
+            "approval_notes": approval_notes,
         },
     }
 
