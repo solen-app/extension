@@ -18,7 +18,7 @@ def test_verify_extension_matches_contract_and_locales() -> None:
     core_env = os.environ.get("SOLEN_CORE_DIR")
     core_dir = Path(core_env) if core_env else None
     info = browser_ext.verify_extension(solen_core=core_dir)
-    assert info["version"] == "1.0.0"
+    assert info["version"] == "1.0.1"
     assert info["min_host_version"] == "0.7.1"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
@@ -37,19 +37,23 @@ def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_pat
     assert produced_files == [
         "SHA256SUMS",
         f"solen-extension-chromium-{ver}.zip",
+        f"solen-extension-chromium-store-{ver}.zip",
         f"solen-extension-firefox-{ver}.zip",
     ]
 
     sums_lines = (rel_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-    assert len(sums_lines) == 2
+    assert len(sums_lines) == 3
     for line in sums_lines:
         digest, filename = line.split("  ", 1)
         assert len(digest) == 64
         assert digest == browser_ext.sha256_hex(rel_dir / filename)
 
+    with zipfile.ZipFile(rel_dir / f"solen-extension-chromium-store-{ver}.zip") as store_zf:
+        store_manifest = json.loads(store_zf.read("manifest.json").decode("utf-8"))
+    assert "key" not in store_manifest
+
     notes_text = notes_file.read_text(encoding="utf-8")
-    assert "Mozilla AMO" in notes_text
-    assert "store/" in notes_text
+    assert "chromium-store" in notes_text
 
     with pytest.raises(ValueError, match="不一致"):
         browser_ext.package_release(tmp_path / "bad_tag", tag="v0.7.5")
@@ -63,7 +67,7 @@ def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_pat
 def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_path: Path) -> None:
     first = browser_ext.build_extension(tmp_path / "first")
     second = browser_ext.build_extension(tmp_path / "second")
-    assert set(first.keys()) == {"chromium", "firefox"}
+    assert set(first.keys()) == {"chromium", "chromium-store", "firefox"}
 
     for target, zip_path in first.items():
         assert zip_path.is_file()
@@ -87,6 +91,9 @@ def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_pa
             assert manifest["manifest_version"] == browser_ext.MANIFEST_V3
             if target == "chromium":
                 assert "key" in manifest
+                assert manifest["background"]["service_worker"] == "background.js"
+            elif target == "chromium-store":
+                assert "key" not in manifest
                 assert manifest["background"]["service_worker"] == "background.js"
             else:
                 assert manifest["browser_specific_settings"]["gecko"]["id"] == "browser-extension@solenapp.org"

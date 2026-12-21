@@ -442,6 +442,7 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
     )
     assert sorted(sums_entries) == [
         f"solen-extension-chromium-{ver}.zip",
+        f"solen-extension-chromium-store-{ver}.zip",
         f"solen-extension-firefox-{ver}.xpi",
         f"solen-extension-firefox-{ver}.zip",
         "updates.json",

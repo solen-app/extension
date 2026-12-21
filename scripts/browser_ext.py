@@ -53,7 +53,7 @@ REQUIRED_PERMISSIONS = (
 )
 ZIP_FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 MANIFEST_V3 = 3
-TARGETS = ("chromium", "firefox")
+TARGETS = ("chromium", "chromium-store", "firefox")
 
 
 def chromium_extension_id_from_key(pub_key_b64: str) -> str:
@@ -301,7 +301,17 @@ def build_extension(out_dir: Path, src: Path = EXT_SRC) -> dict[str, Path]:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(item, dest)
 
-        shutil.copy2(src / f"manifest.{target}.json", target_dir / "manifest.json")
+        manifest_target = "chromium" if target == "chromium-store" else target
+        manifest_src = src / f"manifest.{manifest_target}.json"
+        if target == "chromium-store":
+            manifest_data = _load_json_dict(manifest_src)
+            manifest_data.pop("key", None)
+            (target_dir / "manifest.json").write_text(
+                json.dumps(manifest_data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            shutil.copy2(manifest_src, target_dir / "manifest.json")
 
         zip_path = out_dir / f"solen-extension-{target}.zip"
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
@@ -405,6 +415,7 @@ def package_release(
         "version": version,
         "tag": expected_tag,
         "chromium_zip": asset_paths["chromium"],
+        "chromium_store_zip": asset_paths["chromium-store"],
         "firefox_zip": asset_paths["firefox"],
         "sha256sums": str(sums_path),
     }
