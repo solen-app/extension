@@ -101,8 +101,14 @@ jobs:
             exit 0
           fi
           existing_args=()
-          if curl --http1.1 -fsSL https://solenapp.org/extensions/updates.json -o "$RUNNER_TEMP/existing-updates.json" 2>/dev/null; then
+          http_code="$(curl --http1.1 -sS -o "$RUNNER_TEMP/existing-updates.json" -w "%{http_code}" https://solenapp.org/extensions/updates.json)"
+          if [ "$http_code" = "200" ]; then
             existing_args=(--existing-updates "$RUNNER_TEMP/existing-updates.json")
+          elif [ "$http_code" = "404" ]; then
+            echo "::notice title=首次生成 updates.json::官网尚未存在 updates.json（HTTP 404），将初始化创建。"
+          else
+            echo "::error title=拉取历史 updates.json 失败::https://solenapp.org/extensions/updates.json 返回 HTTP ${http_code}，为防止截断历史升级条目已中止构建。"
+            exit 1
           fi
           uv run --no-sync python scripts/amo_sign.py sign \
             --out dist/release \
@@ -152,10 +158,11 @@ jobs:
           fi
           site_dir="$RUNNER_TEMP/solen-site"
           rm -rf "$site_dir"
+          GH_TOKEN="$SITE_SYNC_TOKEN" gh auth setup-git
           GH_TOKEN="$SITE_SYNC_TOKEN" gh repo clone solen-app/site "$site_dir" -- --depth=1
           git -C "$site_dir" config user.name "github-actions[bot]"
           git -C "$site_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          sync_json="$(uv run --no-sync python scripts/amo_sign.py sync-site \
+          sync_json="$(GH_TOKEN="$SITE_SYNC_TOKEN" uv run --no-sync python scripts/amo_sign.py sync-site \
             --site-dir "$site_dir" \
             --xpi "dist/release/solen-extension-firefox-${VERSION}.xpi" \
             --version "$VERSION" \

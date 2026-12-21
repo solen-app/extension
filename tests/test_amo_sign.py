@@ -82,8 +82,11 @@ class MockAmoState:
     validation_valid: bool = True
     approval_status: str = "public"
     corrupt_download_hash: bool = False
+    omit_download_hash: bool = False
     transient_503_once: bool = False
     redirect_download_to_cdn: bool = True
+    direct_cdn_download_url: bool = False
+    use_latest_unlisted_version_key: bool = True
 
     seen_jtis: list[str] = field(default_factory=list)
     uploaded_channel: str = ""
@@ -217,15 +220,17 @@ def run_mock_amo_servers(state: MockAmoState) -> Iterator[str]:
             with lock:
                 state.put_addon_id = addon_seg
                 state.put_payload = payload
+            version_payload = {
+                "id": "ver-8001",
+                "edit_url": "https://addons.mozilla.org/en-US/developers/addon/solen/versions/8001",
+                "file": {"status": "unreviewed", "url": ""},
+            }
+            resp_key = "latest_unlisted_version" if state.use_latest_unlisted_version_key else "version"
             self._send_json(
                 202,
                 {
                     "guid": "browser-extension@solenapp.org",
-                    "version": {
-                        "id": "ver-8001",
-                        "edit_url": "https://addons.mozilla.org/en-US/developers/addon/solen/versions/8001",
-                        "file": {"status": "unreviewed", "url": ""},
-                    },
+                    resp_key: version_payload,
                 },
             )
 
@@ -262,7 +267,12 @@ def run_mock_amo_servers(state: MockAmoState) -> Iterator[str]:
                     ready = state.approval_polls >= state.approval_polls_before_ready
                     target_status = state.approval_status if ready else "unreviewed"
                     signed_hash = state.signed_xpi_hash
-                dl_url = f"http://127.0.0.1:{amo_port}/api/v5/downloads/file/8001/solen.xpi"
+                dl_url = (
+                    f"http://127.0.0.1:{cdn_port}/files/8001/solen.xpi"
+                    if state.direct_cdn_download_url
+                    else f"http://127.0.0.1:{amo_port}/api/v5/downloads/file/8001/solen.xpi"
+                )
+                file_hash = "" if state.omit_download_hash else signed_hash
                 self._send_json(
                     200,
                     {
@@ -270,7 +280,7 @@ def run_mock_amo_servers(state: MockAmoState) -> Iterator[str]:
                         "file": {
                             "status": target_status,
                             "url": dl_url if target_status == "public" else "",
-                            "hash": signed_hash if target_status == "public" else "",
+                            "hash": file_hash if target_status == "public" else "",
                         },
                     },
                 )
@@ -498,6 +508,25 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
     )
     assert sync_second["changed"] is False
 
+    # 验证在 shallow clone 场景下远端同名分支已存在时再次补签推送（--force-with-lease 需先 fetch 建立 lease）
+    shallow_work = tmp_path / "site-shallow"
+    subprocess.run(
+        ["git", "clone", "--depth=1", f"file://{bare_remote}", str(shallow_work)],
+        env=git_env,
+        check=True,
+    )
+    sync_shallow = amo_sign.sync_site_checkout(
+        site_dir=shallow_work,
+        xpi_path=res.xpi_path,
+        version="0.8.0",
+        commit=True,
+        push=True,
+        git_env=git_env,
+    )
+    assert sync_shallow["changed"] is True
+    assert len(sync_shallow["commit"]) == 40
+    assert (res.xpi_path.stat().st_mode & 0o777) == 0o644
+
 
 def test_amo_sign_error_propagation_on_validation_rejection_and_hash_mismatch(tmp_path: Path) -> None:
     # 1. 静态校验失败 -> AmoValidationError 且不残留任何伪产物
@@ -550,7 +579,43 @@ def test_amo_sign_error_propagation_on_validation_rejection_and_hash_mismatch(tm
             amo_sign.sign_unlisted_firefox_release(out_hash, client=client)
     assert list(out_hash.iterdir()) == []
 
-    # 4. 鉴权失败（错误 secret）-> AmoApiError(401)
+    # 4. 首次下载 URL 即跨源指向 CDN 时严禁发送 Authorization 头
+    direct_cdn_state = MockAmoState(
+        validation_polls_before_ready=1,
+        approval_polls_before_ready=1,
+        direct_cdn_download_url=True,
+        use_latest_unlisted_version_key=False,
+    )
+    out_direct_cdn = tmp_path / "out_direct_cdn"
+    with run_mock_amo_servers(direct_cdn_state) as base_url:
+        client = amo_sign.AmoV5Client(
+            issuer=direct_cdn_state.issuer,
+            secret=direct_cdn_state.secret,
+            base_url=base_url,
+            poll_initial_sec=0.01,
+        )
+        amo_sign.sign_unlisted_firefox_release(out_direct_cdn, client=client)
+    assert direct_cdn_state.cdn_saw_authorization_header is False
+
+    # 5. AMO 未返回 file.hash 时拒绝静默跳过哈希核验
+    no_hash_state = MockAmoState(
+        validation_polls_before_ready=1,
+        approval_polls_before_ready=1,
+        omit_download_hash=True,
+    )
+    out_no_hash = tmp_path / "out_no_hash"
+    with run_mock_amo_servers(no_hash_state) as base_url:
+        client = amo_sign.AmoV5Client(
+            issuer=no_hash_state.issuer,
+            secret=no_hash_state.secret,
+            base_url=base_url,
+            poll_initial_sec=0.01,
+        )
+        with pytest.raises(amo_sign.AmoError, match="SHA-256"):
+            amo_sign.sign_unlisted_firefox_release(out_no_hash, client=client)
+    assert list(out_no_hash.iterdir()) == []
+
+    # 6. 鉴权失败（错误 secret）-> AmoApiError(401)
     auth_state = MockAmoState()
     with run_mock_amo_servers(auth_state) as base_url:
         bad_client = amo_sign.AmoV5Client(

@@ -79,11 +79,22 @@ def _b64url_encode(data: bytes) -> str:
 
 def parse_strict_semver(version: str) -> tuple[int, int, int]:
     """解析严格三段非负整数语义化版本号，用于 `updates.json` 版本排序与校验。"""
-    match = SEMVER_TRIPLE_RE.match(version.strip())
+    if version != version.strip():
+        msg = f"版本号不能包含首尾空白：{version!r}"
+        raise ValueError(msg)
+    match = SEMVER_TRIPLE_RE.match(version)
     if not match:
         msg = f"非法语义化版本号：{version!r}"
         raise ValueError(msg)
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _normalized_origin(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]:
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    default_port = 443 if scheme == "https" else 80
+    port = parsed.port if parsed.port is not None else default_port
+    return (scheme, host, port)
 
 
 def validate_endpoint_url(url: str, *, label: str = "URL") -> urllib.parse.SplitResult:
@@ -173,7 +184,11 @@ def _encode_multipart_upload(channel: str, file_name: str, file_bytes: bytes) ->
 
 
 class _CrossOriginAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """在跟随 HTTP 重定向时强制校验 HTTPS，并在跨源跳转（如跳往 CDN）时剥离 `Authorization` 头。"""
+    """在跟随 HTTP 重定向时强制校验 HTTPS，并在跳离 AMO 源时剥离 `Authorization` 头。"""
+
+    def __init__(self, allowed_auth_origin: tuple[str, str, int]) -> None:
+        super().__init__()
+        self._allowed_auth_origin = allowed_auth_origin
 
     def redirect_request(
         self,
@@ -184,15 +199,12 @@ class _CrossOriginAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: HTTPMessage,
         newurl: str,
     ) -> urllib.request.Request | None:
-        source_parsed = validate_endpoint_url(req.full_url, label="重定向源 URL")
+        validate_endpoint_url(req.full_url, label="重定向源 URL")
         target_parsed = validate_endpoint_url(newurl, label="重定向目标 URL")
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is None:
             return None
-        if (source_parsed.scheme, source_parsed.netloc.lower()) != (
-            target_parsed.scheme,
-            target_parsed.netloc.lower(),
-        ):
+        if _normalized_origin(target_parsed) != self._allowed_auth_origin:
             for header_map in (redirected.headers, redirected.unredirected_hdrs):
                 for key in list(header_map.keys()):
                     if key.lower() == "authorization":
@@ -269,6 +281,7 @@ def verify_signed_xpi_bytes(
     expected_version: str,
     expected_update_url: str,
     expected_hash: str | None = None,
+    require_hash: bool = False,
 ) -> str:
     """校验下载的已签名 `.xpi` 字节流：非空、哈希一致、包含 Mozilla 签名文件且清单元数据精确匹配。"""
     if not xpi_bytes:
@@ -279,7 +292,11 @@ def verify_signed_xpi_bytes(
         raise AmoError(msg)
 
     actual_sha256 = hashlib.sha256(xpi_bytes).hexdigest()
-    if expected_hash is not None and expected_hash.strip():
+    if expected_hash is None:
+        if require_hash:
+            msg = "AMO 未返回已签名 .xpi 的 file.hash，拒绝跳过 SHA-256 校验"
+            raise AmoError(msg)
+    else:
         clean_expected = expected_hash.strip().lower()
         if not clean_expected.startswith("sha256:"):
             msg = f"不支持的 AMO 文件哈希算法（期望 sha256:<hex>）：{expected_hash!r}"
@@ -301,14 +318,26 @@ def verify_signed_xpi_bytes(
                 if corrupt_member is not None:
                     msg = f"已签名 .xpi 压缩条目损坏：{corrupt_member}"
                     raise AmoError(msg)
-                names = set(zf.namelist())
+                namelist = zf.namelist()
+                names = set(namelist)
+                if len(namelist) != len(names):
+                    msg = "已签名 .xpi 包含重复 ZIP 条目"
+                    raise AmoError(msg)
                 if "manifest.json" not in names:
                     msg = "已签名 .xpi 缺少 manifest.json"
                     raise AmoError(msg)
-                if not (names & SIGNATURE_ENTRIES):
+                matched_sigs = sorted(names & SIGNATURE_ENTRIES)
+                if not matched_sigs:
                     msg = f"已签名 .xpi 缺少 Mozilla 官方签名文件（期望包含 {sorted(SIGNATURE_ENTRIES)} 之一）"
                     raise AmoError(msg)
-                manifest_raw = json.loads(zf.read("manifest.json").decode("utf-8"))
+                if not any(zf.getinfo(sig).file_size > 0 for sig in matched_sigs):
+                    msg = f"已签名 .xpi 中的 Mozilla 签名文件为空：{matched_sigs}"
+                    raise AmoError(msg)
+                try:
+                    manifest_raw = json.loads(zf.read("manifest.json").decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    msg = f"已签名 .xpi 内的 manifest.json 无法解析：{exc}"
+                    raise AmoError(msg) from exc
         except zipfile.BadZipFile as exc:
             msg = f"下载的 .xpi 不是合法的 ZIP/XPI 归档：{exc}"
             raise AmoError(msg) from exc
@@ -371,7 +400,8 @@ class AmoV5Client:
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         normalized_base = base_url if base_url.endswith("/") else f"{base_url}/"
-        validate_endpoint_url(normalized_base, label="AMO Base URL")
+        parsed_base = validate_endpoint_url(normalized_base, label="AMO Base URL")
+        self._amo_origin = _normalized_origin(parsed_base)
         self._issuer = issuer
         self._secret = secret
         self._addons_base = urllib.parse.urljoin(normalized_base, "addons/")
@@ -384,7 +414,7 @@ class AmoV5Client:
         self._max_transient_retries = max_transient_retries
         self._sleep = sleep_fn
         self._clock = clock_fn
-        self._opener = urllib.request.build_opener(_CrossOriginAuthStripRedirectHandler())
+        self._opener = urllib.request.build_opener(_CrossOriginAuthStripRedirectHandler(self._amo_origin))
 
     def _auth_header(self) -> str:
         token = build_amo_jwt(self._issuer, self._secret, ttl_sec=self._jwt_ttl_sec)
@@ -401,16 +431,18 @@ class AmoV5Client:
         max_bytes: int = MAX_XPI_BYTES,
         retry_transient: bool = False,
     ) -> bytes:
-        validate_endpoint_url(url, label="AMO 请求 URL")
+        target_parsed = validate_endpoint_url(url, label="AMO 请求 URL")
+        send_auth = _normalized_origin(target_parsed) == self._amo_origin
         attempt = 0
         backoff = max(0.05, self._poll_initial_sec)
 
         while True:
             headers = {
-                "Authorization": self._auth_header(),
                 "Accept": accept,
                 "User-Agent": "solen-extension-amo-signer/1.0",
             }
+            if send_auth:
+                headers["Authorization"] = self._auth_header()
             if content_type is not None:
                 headers["Content-Type"] = content_type
 
@@ -528,7 +560,7 @@ class AmoV5Client:
             body=payload,
             content_type="application/json",
         )
-        version_obj = data.get("version")
+        version_obj = data.get("latest_unlisted_version") or data.get("version") or data.get("current_version")
         if not isinstance(version_obj, dict) or version_obj.get("id") is None:
             msg = f"AMO 版本提交响应缺少 version.id：{data!r}"
             raise AmoApiError(200, msg)
@@ -599,7 +631,11 @@ def _validate_existing_update_entry(entry: object) -> dict[str, Any]:
         msg = "updates.json 版本条目缺少字符串 version"
         raise ValueError(msg)
     parse_strict_semver(ver)
-    if not isinstance(link, str) or not link.startswith("https://"):
+    if not isinstance(link, str):
+        msg = f"updates.json 版本 {ver} 的 update_link 必须为字符串：{link!r}"
+        raise ValueError(msg)
+    parsed_link = validate_endpoint_url(link, label=f"updates.json 版本 {ver} update_link")
+    if parsed_link.scheme != "https":
         msg = f"updates.json 版本 {ver} 的 update_link 必须为 HTTPS URL：{link!r}"
         raise ValueError(msg)
     if not isinstance(uhash, str) or not uhash.startswith("sha256:"):
@@ -688,6 +724,7 @@ def _atomic_write_bytes(dest: Path, content: bytes) -> None:
     tmp_path = Path(tmp_name)
     try:
         tmp_path.write_bytes(content)
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -771,6 +808,7 @@ def sign_unlisted_firefox_release(
             expected_version=version,
             expected_update_url=update_url,
             expected_hash=expected_hash,
+            require_hash=True,
         )
 
     xpi_dest = out_dir / f"solen-extension-firefox-{version}.xpi"
@@ -869,6 +907,17 @@ def sync_site_checkout(
         existing_updates = cast("dict[str, Any]", loaded)
 
     target_branch = branch or f"chore/firefox-xpi-v{version}"
+    if (
+        not target_branch
+        or target_branch.startswith("-")
+        or target_branch in {"main", "master"}
+        or any(ch.isspace() for ch in target_branch)
+    ):
+        msg = f"非法的官网同步分支名（禁止覆盖主干或以 - 开头）：{target_branch!r}"
+        raise ValueError(msg)
+    if not remote or remote.startswith("-") or any(ch.isspace() for ch in remote):
+        msg = f"非法的 Git 远端名称：{remote!r}"
+        raise ValueError(msg)
     if commit or push:
         _run_git(site_dir, ["checkout", "-B", target_branch], env=git_env)
 
@@ -896,11 +945,33 @@ def sync_site_checkout(
             _run_git(site_dir, ["add", "--", rel_xpi, rel_updates], env=git_env)
             _run_git(
                 site_dir,
-                ["commit", "-m", f"chore: 同步 Firefox 官方签名扩展 v{version} 与 updates.json"],
+                [
+                    "commit",
+                    "-m",
+                    f"chore: 同步 Firefox 官方签名扩展 v{version} 与 updates.json",
+                    "--",
+                    rel_xpi,
+                    rel_updates,
+                ],
                 env=git_env,
             )
             commit_sha = _run_git(site_dir, ["rev-parse", "HEAD"], env=git_env)
             if push:
+                # 在 shallow clone 下先尝试拉取远端同名分支建立 --force-with-lease 基准（远端不存在时忽略）
+                subprocess.run(
+                    [
+                        "git",
+                        "fetch",
+                        "--depth=1",
+                        remote,
+                        f"refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}",
+                    ],
+                    cwd=str(site_dir),
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
                 _run_git(
                     site_dir,
                     ["push", "--force-with-lease", remote, f"HEAD:refs/heads/{target_branch}"],
