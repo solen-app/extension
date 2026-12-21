@@ -18,7 +18,7 @@ def test_verify_extension_matches_contract_and_locales() -> None:
     core_env = os.environ.get("SOLEN_CORE_DIR")
     core_dir = Path(core_env) if core_env else None
     info = browser_ext.verify_extension(solen_core=core_dir)
-    assert info["version"] == "0.8.0"
+    assert info["version"] == "1.0.0"
     assert info["min_host_version"] == "0.7.1"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
@@ -28,15 +28,16 @@ def test_verify_extension_matches_contract_and_locales() -> None:
 def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_path: Path) -> None:
     rel_dir = tmp_path / "release"
     notes_file = tmp_path / "notes.md"
-    result = browser_ext.package_release(rel_dir, tag="v0.8.0", notes_out=notes_file)
+    ver = browser_ext.verify_extension()["version"]
+    result = browser_ext.package_release(rel_dir, tag=f"v{ver}", notes_out=notes_file)
 
-    assert result["version"] == "0.8.0"
-    assert result["tag"] == "v0.8.0"
+    assert result["version"] == ver
+    assert result["tag"] == f"v{ver}"
     produced_files = sorted(p.name for p in rel_dir.iterdir())
     assert produced_files == [
         "SHA256SUMS",
-        "solen-extension-chromium-0.8.0.zip",
-        "solen-extension-firefox-0.8.0.zip",
+        f"solen-extension-chromium-{ver}.zip",
+        f"solen-extension-firefox-{ver}.zip",
     ]
 
     sums_lines = (rel_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
@@ -47,9 +48,8 @@ def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_pat
         assert digest == browser_ext.sha256_hex(rel_dir / filename)
 
     notes_text = notes_file.read_text(encoding="utf-8")
-    assert "站点授权 Cookie" in notes_text
-    assert "清晰度直选" in notes_text
-    assert "四态诊断引导" in notes_text
+    assert "Mozilla AMO" in notes_text
+    assert "store/" in notes_text
 
     with pytest.raises(ValueError, match="不一致"):
         browser_ext.package_release(tmp_path / "bad_tag", tag="v0.7.5")

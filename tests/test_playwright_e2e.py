@@ -977,14 +977,14 @@ def test_popup_four_onboarding_states_and_ready_transition(
         assert popup.is_disabled("#btn-settings")
 
         harness.write_host_config(
-            {"mode": "extension_outdated", "hostVersion": "1.2.0", "minExtensionVersion": "0.9.0"}
+            {"mode": "extension_outdated", "hostVersion": "9.2.0", "minExtensionVersion": "9.0.0"}
         )
         popup.click("#btn-guide-secondary")
         popup.wait_for_selector(
             "#status-card[data-onboarding-state='version_outdated'][data-outdated-side='extension']",
             timeout_ms=6000,
         )
-        assert "v0.9.0" in popup.inner_text("#status-detail")
+        assert "v9.0.0" in popup.inner_text("#status-detail")
         expected_slug = "firefox" if engine == "firefox" else "chrome"
         popup.click("#btn-guide-primary")
         opened_ext_url = _wait_and_close_opened_official_tab(
