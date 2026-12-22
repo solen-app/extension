@@ -914,8 +914,10 @@ function scheduleOverlayMediaPush(tabId) {
         : undefined;
       for (const frameId of frames) {
         const itemsForFrame = frameId === null ? [] : frameMedia(bucket, frameId, { forUi: true });
-        let enabled = tabEnabled;
-        if (frameId !== null && frameId > 0 && bucket.pageUrl) {
+        let enabled;
+        if (frameId === 0) {
+          enabled = tabEnabled;
+        } else if (frameId !== null && frameId > 0 && bucket.pageUrl) {
           const sampleFrameUrl = itemsForFrame.find((i) => i?.frameUrl)?.frameUrl || "";
           if (sampleFrameUrl) {
             enabled = isOverlayEnabledForFrame(bucket.pageUrl, sampleFrameUrl, Boolean(bucket.incognito));
@@ -2227,9 +2229,18 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // 来自视频悬浮按钮：多视频信息流中将单条卡片永久链接交由桌面端解析下载（严格限制与当前标签页同源）
+  // 来自视频悬浮按钮：多视频信息流中将单条卡片永久链接交由桌面端解析下载（仅允许顶层 frame 且严格同源）
   if (msg.type === "overlay_download_permalink" && sender.tab && typeof sender.tab.id === "number") {
     void (async () => {
+      if (sender.frameId !== 0) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "invalid-caller",
+          message: i18nMsg("errInvalidUrl", "Invalid download URL"),
+        });
+        return;
+      }
       const tabId = sender.tab.id;
       const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
       const bucket = tabMedia.get(tabId);
@@ -2247,9 +2258,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const parsedTarget = new URL(targetUrl);
         const parsedPage = new URL(ctx.pageUrl || sender.tab.url || "");
+        const parsedSender = new URL(sender.url || "");
         sameOrigin =
           (parsedTarget.protocol === "http:" || parsedTarget.protocol === "https:") &&
-          parsedTarget.origin === parsedPage.origin;
+          parsedTarget.origin === parsedPage.origin &&
+          parsedTarget.origin === parsedSender.origin;
       } catch {
         sameOrigin = false;
       }

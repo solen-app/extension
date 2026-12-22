@@ -1701,11 +1701,28 @@ const formatted = formatCatalogMessage(
       message: "识别到 $TOTAL$ 项 · 可下载 $DOWNLOADABLE$ 项",
       placeholders: {{ total: {{ content: "$1" }}, downloadable: {{ content: "$2" }} }},
     }},
+    sendFailed: {{
+      message: "发送失败：$$ $REASON$",
+      placeholders: {{ reason: {{ content: "$1" }} }},
+    }},
   }},
   "mediaSummary",
   ["9", "7"],
 );
 assert.equal(formatted, "识别到 9 项 · 可下载 7 项");
+assert.equal(
+  formatCatalogMessage(
+    {{
+      sendFailed: {{
+        message: "发送失败：$$ $REASON$",
+        placeholders: {{ reason: {{ content: "$1" }} }},
+      }},
+    }},
+    "sendFailed",
+    ["$$100 $&"],
+  ),
+  "发送失败：$ $$100 $&",
+);
 
 // 2. Content-Range 解析与极小 MP4 init/Range 碎片过滤（绝不误杀 .m3u8 / .mpd）
 assert.equal(parseContentRangeTotal("bytes 0-748/5242880"), 5242880);
@@ -1817,9 +1834,11 @@ const mByMeta = matchMediaForVideoElement(
 assert.equal(mByMeta.length, 1);
 assert.equal(mByMeta[0].url, feedPool[2].url);
 
-// 3c. 无法唯一归属时返回空，绝不把全页 3 条流全部塞入单个悬浮窗
+// 3c. 无法唯一归属时返回空（即便流池当前只有 1 条流），绝不把其他视频的流错绑到未匹配视频上
 const mAmbiguous = matchMediaForVideoElement({{ videoCount: 3 }}, feedPool);
 assert.equal(mAmbiguous.length, 0);
+const mSingleStreamMultiVideo = matchMediaForVideoElement({{ videoCount: 2 }}, [feedPool[0]]);
+assert.equal(mSingleStreamMultiVideo.length, 0);
 """
     result = subprocess.run(
         [node, "--input-type=module", "-e", script],

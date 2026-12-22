@@ -672,7 +672,10 @@
   }
 
   function findCardPermalinkForVideo(video) {
-    const card = video.closest("article, [data-testid='tweet'], [role='article']");
+    if (window !== window.top) {
+      return null;
+    }
+    const card = video.closest("article, [role='article']");
     if (!card || card.querySelectorAll("video").length !== 1) {
       return null;
     }
@@ -729,7 +732,11 @@
 
     const peerVideos = Array.isArray(allVideos) ? allVideos : Array.from(document.querySelectorAll("video"));
     const otherDirectUrls = new Set();
+    let visibleVideoCount = 0;
     for (const peer of peerVideos) {
+      if (computeVideoOverlayPosition(peer) !== null) {
+        visibleVideoCount += 1;
+      }
       if (peer === video) continue;
       for (const peerUrl of extractMediaElementUrls(peer)) {
         if (!directSet.has(peerUrl)) {
@@ -746,7 +753,7 @@
       downloadable = supportedPool.filter((item) => directSet.has(item.url));
     } else {
       const unowned = supportedPool.filter((item) => !otherDirectUrls.has(item.url));
-      if (peerVideos.length <= 1 || unowned.length <= 1) {
+      if (visibleVideoCount <= 1) {
         downloadable = unowned.slice();
       } else {
         // 多视频信息流精准归属：1) 媒体 ID Token -> 2) 分辨率+时长 -> 3) 播放/加载时间窗口
@@ -1320,19 +1327,23 @@
   }
 
   let overlayInitInFlight = false;
+  let mediaPushSeq = 0;
 
   async function initOverlayState() {
     if (overlayState.initialized || overlayInitInFlight) return;
     overlayInitInFlight = true;
+    const seqBefore = mediaPushSeq;
     try {
       const res = await sendBg({ type: "overlay_get_state", pageUrl: location.href });
       if (res && res.ok) {
         overlayState.initialized = true;
         overlayState.enabled = Boolean(res.enabled);
         overlayState.canSelectMasterQuality = Boolean(res.canSelectMasterQuality);
-        overlayState.drmDetected = Boolean(res.drmDetected);
-        overlayState.drmSystem = res.drmSystem || null;
-        overlayState.media = Array.isArray(res.media) ? res.media : [];
+        if (mediaPushSeq === seqBefore) {
+          overlayState.drmDetected = Boolean(res.drmDetected);
+          overlayState.drmSystem = res.drmSystem || null;
+          overlayState.media = Array.isArray(res.media) ? res.media : [];
+        }
         scheduleOverlaySync();
       }
     } finally {
@@ -1404,6 +1415,7 @@
       return false;
     }
     if (message.type === "overlay_media_updated") {
+      mediaPushSeq += 1;
       if (typeof message.enabled === "boolean") {
         overlayState.enabled = message.enabled;
         overlayState.initialized = true;

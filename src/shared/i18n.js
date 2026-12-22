@@ -53,7 +53,7 @@ export function formatCatalogMessage(catalog, key, substitutions) {
     : substitutions !== undefined && substitutions !== null
       ? [String(substitutions)]
       : [];
-  let text = entry.message;
+  const placeholderMap = new Map();
   const placeholders = entry.placeholders && typeof entry.placeholders === "object" ? entry.placeholders : null;
   if (placeholders) {
     for (const [phName, phDef] of Object.entries(placeholders)) {
@@ -62,9 +62,14 @@ export function formatCatalogMessage(catalog, key, substitutions) {
         const idx = Number(idxStr) - 1;
         return idx >= 0 && idx < args.length ? args[idx] : "";
       });
-      const escaped = phName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      text = text.replace(new RegExp(`\\$${escaped}\\$`, "gi"), resolved);
+      placeholderMap.set(phName.toLowerCase(), resolved);
     }
   }
-  return text.replace(/\$\$/g, "$");
+  return entry.message.replace(/\$\$|\$([A-Za-z0-9_@]+)\$/g, (match, phName) => {
+    if (match === "$$") {
+      return "$";
+    }
+    const keyLower = String(phName || "").toLowerCase();
+    return placeholderMap.has(keyLower) ? placeholderMap.get(keyLower) : match;
+  });
 }

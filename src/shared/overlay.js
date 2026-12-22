@@ -570,7 +570,7 @@ export function matchMediaForVideoElement(videoMeta, downloadablePool) {
   if (unowned.length === 0) {
     return [];
   }
-  if ((videoMeta?.videoCount ?? 1) <= 1 || unowned.length === 1) {
+  if ((videoMeta?.videoCount ?? 1) <= 1) {
     return unowned;
   }
 

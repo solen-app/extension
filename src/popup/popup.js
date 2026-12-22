@@ -12,8 +12,14 @@ async function ensureLocaleCatalog() {
     (typeof navigator !== "undefined" ? navigator.language : "") ||
     "en";
   const expectedLocale = normalizeUiLocale(uiLang);
-  const actualLocale = normalizeUiLocale(api.i18n?.getMessage?.("@@ui_locale") || "");
-  if (expectedLocale === actualLocale) {
+  const rawActual = String(api.i18n?.getMessage?.("@@ui_locale") || "")
+    .trim()
+    .replace(/-/g, "_")
+    .toLowerCase();
+  const exactHit =
+    rawActual === expectedLocale.toLowerCase() ||
+    (expectedLocale === "en" && (rawActual === "en" || rawActual.startsWith("en_")));
+  if (exactHit) {
     fallbackLocaleCatalog = null;
     return;
   }
