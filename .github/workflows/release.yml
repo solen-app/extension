@@ -135,13 +135,7 @@ jobs:
           http_code="$(curl --http1.1 -sSL -o "$RUNNER_TEMP/existing-updates.json" -w "%{http_code}" https://solenapp.org/extensions/updates.json)"
           if [ "$http_code" = "200" ]; then
             existing_args=(--existing-updates "$RUNNER_TEMP/existing-updates.json")
-            already_signed="$(python3 -c '
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-ver = sys.argv[2]
-updates = data.get("addons", {}).get("browser-extension@solenapp.org", {}).get("updates", [])
-print("true" if any(u.get("version") == ver for u in updates) else "false")
-' "$RUNNER_TEMP/existing-updates.json" "$VERSION")"
+            already_signed="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); u=d.get("addons",{}).get("browser-extension@solenapp.org",{}).get("updates",[]); print("true" if any(x.get("version")==sys.argv[2] for x in u) else "false")' "$RUNNER_TEMP/existing-updates.json" "$VERSION")"
             if [ "$already_signed" = "true" ]; then
               echo "::notice title=AMO 自托管版本已存在::官网 updates.json 已包含 v${VERSION} 签名记录，幂等跳过重复 AMO 签名，继续执行后续商店发布。"
               echo "signed=false" >> "$GITHUB_OUTPUT"
