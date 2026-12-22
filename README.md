@@ -42,7 +42,7 @@ AMO_JWT_ISSUER="user:..." AMO_JWT_SECRET="..." \
   uv run --no-sync python scripts/amo_sign.py publish-listed --store-dir store
 ```
 
-## 商店提审物料与展示图（Chrome / Edge / Firefox AMO）
+## 商店提审物料与自动发布（Chrome / Edge / Firefox AMO）
 
 三语商店文案、权限最小化审查说明、独立隐私政策与标准尺寸展示图位于 [`store/`](store/) 目录：
 
@@ -50,6 +50,11 @@ AMO_JWT_ISSUER="user:..." AMO_JWT_SECRET="..." \
 uv run --no-sync python scripts/store_assets.py render --out store/screenshots
 uv run --no-sync python scripts/store_assets.py verify
 ```
+
+推送 `v*` 标签（或在 Actions 中手动触发 `release.yml` 并填入已发版 `tag`）时，若仓库已配置对应 Secrets，流水线将自动把 `solen-extension-chromium-store-<version>.zip` 上传并提交审核（若商店已有版本正在审核中则自动安全跳过，绝不撤销排队审核）：
+
+- **Microsoft Edge Add-ons（Publish API v1.1）**：配置 `EDGE_CLIENT_ID`、`EDGE_API_KEY`（可选 `EDGE_PRODUCT_ID`，默认 `0RDCKBC81HZ8`）。
+- **Chrome Web Store（API v2）**：配置 `CHROME_CLIENT_ID`、`CHROME_CLIENT_SECRET`、`CHROME_REFRESH_TOKEN`（可选 `CHROME_PUBLISHER_ID`、`CHROME_EXTENSION_ID`，已内置公开默认值）。
 
 ## 许可证
 

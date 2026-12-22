@@ -15,6 +15,16 @@ on:
         required: false
         default: false
         type: boolean
+      publish_edge:
+        description: "自动上传并提审至 Microsoft Edge Add-ons 商店（需已配置 EDGE_CLIENT_ID / EDGE_API_KEY）"
+        required: false
+        default: true
+        type: boolean
+      publish_chrome:
+        description: "自动上传并提审至 Chrome Web Store 商店（需已配置 CHROME_CLIENT_ID / CHROME_CLIENT_SECRET / CHROME_REFRESH_TOKEN）"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -217,3 +227,54 @@ jobs:
           fi
           script_path="${AMO_SCRIPT:-scripts/amo_sign.py}"
           PYTHONPATH=scripts uv run --no-sync python "$script_path" publish-listed --store-dir store
+
+      - name: 自动发布至 Microsoft Edge Add-ons 商店（配置 EDGE_* Secrets 时）
+        if: >-
+          steps.meta.outputs.release_tag != '' &&
+          (github.event_name == 'push' || inputs.publish_edge != false)
+        env:
+          VERSION: ${{ steps.pkg.outputs.version }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+        run: |
+          if [ -z "$EDGE_CLIENT_ID" ] || [ -z "$EDGE_API_KEY" ]; then
+            echo "::warning title=未配置 Edge Publish API 密钥::尚未设置 EDGE_CLIENT_ID 与 EDGE_API_KEY Secrets，本次跳过 Microsoft Edge Add-ons 自动提审。配置后可通过 workflow_dispatch 输入对应 tag 一键补推。"
+            exit 0
+          fi
+          publish_script="scripts/store_publish.py"
+          if [ ! -f "$publish_script" ]; then
+            git fetch --depth=1 origin "$WORKFLOW_SHA"
+            git show "${WORKFLOW_SHA}:scripts/store_publish.py" > "$RUNNER_TEMP/store_publish.py"
+            publish_script="$RUNNER_TEMP/store_publish.py"
+          fi
+          uv run --no-sync python "$publish_script" edge \
+            --zip "dist/release/solen-extension-chromium-store-${VERSION}.zip" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: 自动发布至 Chrome Web Store 商店（配置 CHROME_* Secrets 时）
+        if: >-
+          steps.meta.outputs.release_tag != '' &&
+          (github.event_name == 'push' || inputs.publish_chrome != false)
+        env:
+          VERSION: ${{ steps.pkg.outputs.version }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          CHROME_PUBLISHER_ID: ${{ secrets.CHROME_PUBLISHER_ID }}
+          CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
+          CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
+          CHROME_CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
+          CHROME_REFRESH_TOKEN: ${{ secrets.CHROME_REFRESH_TOKEN }}
+        run: |
+          if [ -z "$CHROME_CLIENT_ID" ] || [ -z "$CHROME_CLIENT_SECRET" ] || [ -z "$CHROME_REFRESH_TOKEN" ]; then
+            echo "::warning title=未配置 Chrome Web Store API 密钥::尚未设置 CHROME_CLIENT_ID / CHROME_CLIENT_SECRET / CHROME_REFRESH_TOKEN Secrets，本次跳过 Chrome Web Store 自动提审。配置后可通过 workflow_dispatch 输入对应 tag 一键补推。"
+            exit 0
+          fi
+          publish_script="scripts/store_publish.py"
+          if [ ! -f "$publish_script" ]; then
+            git fetch --depth=1 origin "$WORKFLOW_SHA"
+            git show "${WORKFLOW_SHA}:scripts/store_publish.py" > "$RUNNER_TEMP/store_publish.py"
+            publish_script="$RUNNER_TEMP/store_publish.py"
+          fi
+          uv run --no-sync python "$publish_script" chrome \
+            --zip "dist/release/solen-extension-chromium-store-${VERSION}.zip"
