@@ -2,6 +2,15 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.0.2] - 2026-12-22
+
+### 多视频信息流悬浮按钮、宿主诊断、本地化与媒体嗅探修复
+
+- **多站点视频悬浮按钮稳定显示与单视频精准归属**（[#18](https://github.com/solen-app/extension/issues/18)、[#19](https://github.com/solen-app/extension/pull/19)）：解除 MSE（`blob:`）视频仅限单 `<video>` 页面挂载的限制，引入通用多视频精准归属（媒体 ID Token、分辨率与时长、播放活跃时间窗口及顶层同源卡片永久链接降级），确保多视频信息流中每个视频都能稳定显示且仅展示自身媒体流；在非静默站点默认以低干扰轻量态可见，穿透透明交互遮罩层，并修复 Service Worker 冷启动竞态与 SPA 动态视频节点监听。
+- **Native Messaging `forbidden` 精准诊断**：新增 `host_forbidden` 诊断状态，明确区分「未安装桌面端」与「当前扩展 ID 未在旧版桌面端白名单中」，引导升级 Solen 桌面端至 `v0.7.7+`；同时明确手动解压加载请使用带固定 ID 的 `solen-extension-chromium-<version>.zip`，`solen-extension-chromium-store-<version>.zip` 仅供 Chrome / Edge 商店提审。
+- **多语言归一化与精准词典回退**：新增 `src/shared/i18n.js` 规范化 `zh-CN` / `zh-Hans-CN` / `zh-SG` / `zh`（简体中文）与 `zh-TW` / `zh-HK` / `zh-Hant`（繁體中文）标签，弹窗在浏览器未精确命中对应 `_locales` 目录时自动加载精准词典回退。
+- **过滤极小二进制 `.mp4` init/Range 碎片**：在网络嗅探阶段解析 `Content-Range` 获取完整资源总大小，滤除 `< 8 KiB` 的 fMP4 初始化分段与 Range 探测碎片，同时完整保留合法 `.m3u8` / `.mpd` 文本清单。
+
 ## [1.0.1] - 2026-12-21
 
 ### 商店发行包与 AMO 公开目录提审增强
