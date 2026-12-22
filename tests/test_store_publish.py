@@ -133,7 +133,7 @@ def test_edge_publish_happy_path_in_review_skip_and_failure(tmp_path: Path) -> N
     try:
         res = store_publish.publish_edge(
             zip_path=zip_file,
-            product_id="0RDCKBC81HZ8",
+            product_id="09290f4f-1153-45ab-a9d6-82b9deb78a58",
             client_id="edge-client-1",
             api_key="secret-key",
             notes="Release 1.0.2",
@@ -148,7 +148,7 @@ def test_edge_publish_happy_path_in_review_skip_and_failure(tmp_path: Path) -> N
         state.edge_mode = "in_review"
         skipped = store_publish.publish_edge(
             zip_path=zip_file,
-            product_id="0RDCKBC81HZ8",
+            product_id="09290f4f-1153-45ab-a9d6-82b9deb78a58",
             client_id="edge-client-1",
             api_key="secret-key",
             api_base=base,
@@ -160,7 +160,7 @@ def test_edge_publish_happy_path_in_review_skip_and_failure(tmp_path: Path) -> N
         with pytest.raises(store_publish.StorePublishError, match="Invalid manifest"):
             store_publish.publish_edge(
                 zip_path=zip_file,
-                product_id="0RDCKBC81HZ8",
+                product_id="09290f4f-1153-45ab-a9d6-82b9deb78a58",
                 client_id="edge-client-1",
                 api_key="secret-key",
                 api_base=base,
