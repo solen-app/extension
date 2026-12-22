@@ -52,6 +52,7 @@ import {
   canChooseVideo,
   classifyMediaResource,
   collapseSubordinateMediaItems,
+  evaluateObservedMediaSize,
   formatDuration,
   formatDrmSystem,
   inspectDashManifest,
@@ -66,6 +67,7 @@ import {
 } from "./shared/overlay.js";
 import {
   diagnoseHostStatus,
+  isNativeHostForbiddenError,
   isOfficialGuideUrl,
   normalizePlatformOs,
 } from "./shared/onboarding.js";
@@ -900,22 +902,37 @@ function scheduleOverlayMediaPush(tabId) {
   }
   const timer = setTimeout(() => {
     overlayPushTimers.delete(tabId);
-    const bucket = tabMedia.get(tabId);
-    if (!bucket) return;
-    // 媒体地址可能携带签名。跨框架只广播限制状态。
-    const frames = bucket.drmDetected ? [null] :
-      new Set([...bucket.items.values()].map((item) => item.frameId).filter(Number.isInteger));
-    for (const frameId of frames) {
-      void sendTabMessage(tabId, {
-        type: "overlay_media_updated",
-        drmDetected: Boolean(bucket.drmDetected),
-        drmSystem: bucket.drmSystem || null,
-        canSelectMasterQuality: Boolean(hostCapabilities.preferredQuality),
-        media: frameId === null ? [] : frameMedia(bucket, frameId, { forUi: true }),
-      }, frameId === null ? undefined : { frameId }).catch(() => {
-        console.debug("Solen overlay frame unavailable", tabId, frameId);
-      });
-    }
+    void (async () => {
+      await ensureOverlayPrefsLoaded();
+      const bucket = tabMedia.get(tabId);
+      if (!bucket) return;
+      // 媒体地址可能携带签名。跨框架只广播限制状态。
+      const frames = bucket.drmDetected ? [null] :
+        new Set([...bucket.items.values()].map((item) => item.frameId).filter(Number.isInteger));
+      const tabEnabled = bucket.pageUrl
+        ? isOverlayEnabledForTab(bucket.pageUrl, Boolean(bucket.incognito))
+        : undefined;
+      for (const frameId of frames) {
+        const itemsForFrame = frameId === null ? [] : frameMedia(bucket, frameId, { forUi: true });
+        let enabled = tabEnabled;
+        if (frameId !== null && frameId > 0 && bucket.pageUrl) {
+          const sampleFrameUrl = itemsForFrame.find((i) => i?.frameUrl)?.frameUrl || "";
+          if (sampleFrameUrl) {
+            enabled = isOverlayEnabledForFrame(bucket.pageUrl, sampleFrameUrl, Boolean(bucket.incognito));
+          }
+        }
+        void sendTabMessage(tabId, {
+          type: "overlay_media_updated",
+          ...(typeof enabled === "boolean" ? { enabled } : {}),
+          drmDetected: Boolean(bucket.drmDetected),
+          drmSystem: bucket.drmSystem || null,
+          canSelectMasterQuality: Boolean(hostCapabilities.preferredQuality),
+          media: itemsForFrame,
+        }, frameId === null ? undefined : { frameId }).catch(() => {
+          console.debug("Solen overlay frame unavailable", tabId, frameId);
+        });
+      }
+    })();
   }, 150);
   overlayPushTimers.set(tabId, timer);
 }
@@ -1814,10 +1831,12 @@ if (api.webRequest) {
     (details) => {
       const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
       let contentType = "";
+      let contentRange = "";
       let sizeBytes = null;
       for (const h of headers) {
         const name = String(h.name || "").toLowerCase();
         if (name === "content-type") contentType = String(h.value || "");
+        if (name === "content-range") contentRange = String(h.value || "");
         if (name === "content-length") {
           const parsed = Number(h.value);
           if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
@@ -1834,6 +1853,13 @@ if (api.webRequest) {
       if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300) return;
       const classified = classifyMediaResource(details.url, contentType);
       if (!classified) return;
+      const sizeEval = evaluateObservedMediaSize({
+        format: classified.format,
+        statusCode: details.statusCode,
+        contentLength: sizeBytes,
+        contentRange,
+      });
+      if (sizeEval.ignore) return;
       const frameUrl = details.documentUrl || details.initiator || details.originUrl || "";
       if (capturedEntry?.downgraded || hasAnyHttpsDowngrade(details.url, frameUrl)) {
         if (capturedEntry) capturedEntry.headers = [];
@@ -1852,7 +1878,7 @@ if (api.webRequest) {
           url: details.url,
           format: classified.format,
           downloadable: classified.downloadable,
-          sizeBytes,
+          sizeBytes: sizeEval.sizeBytes,
           contentType: contentType.split(";")[0].trim() || null,
           pageUrl: ctx.pageUrl,
           frameUrl,
@@ -2189,10 +2215,74 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         sendResponse(reply);
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         sendResponse({
           ok: false,
           accepted: false,
-          message: err instanceof Error ? err.message : String(err),
+          ...(isNativeHostForbiddenError(errMsg) ? { code: "host-forbidden" } : {}),
+          message: errMsg,
+        });
+      }
+    })();
+    return true;
+  }
+
+  // 来自视频悬浮按钮：多视频信息流中将单条卡片永久链接交由桌面端解析下载（严格限制与当前标签页同源）
+  if (msg.type === "overlay_download_permalink" && sender.tab && typeof sender.tab.id === "number") {
+    void (async () => {
+      const tabId = sender.tab.id;
+      const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
+      const bucket = tabMedia.get(tabId);
+      if (bucket?.drmDetected) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "drm-restricted",
+          message: i18nMsg("errDrmRestricted", "DRM-protected media cannot be downloaded"),
+        });
+        return;
+      }
+      const targetUrl = String(msg.url || "").trim();
+      let sameOrigin = false;
+      try {
+        const parsedTarget = new URL(targetUrl);
+        const parsedPage = new URL(ctx.pageUrl || sender.tab.url || "");
+        sameOrigin =
+          (parsedTarget.protocol === "http:" || parsedTarget.protocol === "https:") &&
+          parsedTarget.origin === parsedPage.origin;
+      } catch {
+        sameOrigin = false;
+      }
+      if (!sameOrigin) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "invalid-url",
+          message: i18nMsg("errInvalidUrl", "Invalid download URL"),
+        });
+        return;
+      }
+      try {
+        const frameUrl = sender.url || "";
+        const reply = await submitSingleDownload({
+          mode: "manual",
+          url: targetUrl,
+          pageUrl: ctx.pageUrl,
+          extraSourceUrls: [frameUrl, ctx.pageUrl].filter(Boolean),
+          strictSameSiteCookies: true,
+          filename: "",
+          incognito: ctx.incognito,
+          cookieStoreId: ctx.cookieStoreId,
+          method: "GET",
+        });
+        sendResponse(reply);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        sendResponse({
+          ok: false,
+          accepted: false,
+          ...(isNativeHostForbiddenError(errMsg) ? { code: "host-forbidden" } : {}),
+          message: errMsg,
         });
       }
     })();
@@ -2258,10 +2348,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         sendResponse(reply);
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         sendResponse({
           ok: false,
           accepted: false,
-          message: err instanceof Error ? err.message : String(err),
+          ...(isNativeHostForbiddenError(errMsg) ? { code: "host-forbidden" } : {}),
+          message: errMsg,
         });
       }
     })();

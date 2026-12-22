@@ -1,8 +1,41 @@
+import { formatCatalogMessage, normalizeUiLocale } from "../shared/i18n.js";
 import { canChooseVideo, formatBytes, formatDuration } from "../shared/media.js";
 import { api } from "../shared/native.js";
 import { diagnoseHostStatus } from "../shared/onboarding.js";
 
+/** @type {Record<string, any> | null} 当浏览器未精确命中规范语言包（如 zh-Hans-CN / zh-SG / zh-HK）时加载的精准回退词典 */
+let fallbackLocaleCatalog = null;
+
+async function ensureLocaleCatalog() {
+  const uiLang =
+    api.i18n?.getUILanguage?.() ||
+    (typeof navigator !== "undefined" ? navigator.language : "") ||
+    "en";
+  const expectedLocale = normalizeUiLocale(uiLang);
+  const actualLocale = normalizeUiLocale(api.i18n?.getMessage?.("@@ui_locale") || "");
+  if (expectedLocale === actualLocale) {
+    fallbackLocaleCatalog = null;
+    return;
+  }
+  try {
+    const url = api.runtime?.getURL?.(`_locales/${expectedLocale}/messages.json`);
+    if (!url) return;
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const parsed = await resp.json();
+    if (parsed && typeof parsed === "object") {
+      fallbackLocaleCatalog = parsed;
+    }
+  } catch {
+    fallbackLocaleCatalog = null;
+  }
+}
+
 function msg(key, substitutions) {
+  if (fallbackLocaleCatalog) {
+    const override = formatCatalogMessage(fallbackLocaleCatalog, key, substitutions);
+    if (override) return override;
+  }
   return api.i18n.getMessage(key, substitutions) || key;
 }
 
@@ -229,6 +262,22 @@ function renderStatus(state) {
     elStatusDetail.textContent = msg("statusConnectedDetail", [takeoverLabel]);
     elSettings.disabled = false;
     configureGuideButtons({ visible: false });
+  } else if (diag.state === "host_forbidden") {
+    elStatusDot.classList.add("danger");
+    elStatusTitle.textContent = msg("statusHostForbiddenTitle");
+    elStatusDetail.textContent = msg("statusHostForbiddenDetail");
+    elSettings.disabled = true;
+    configureGuideButtons({
+      visible: true,
+      primaryLabel: msg("btnUpdateDesktopApp"),
+      onPrimary: () => {
+        void openOfficialGuideUrl(diag.primaryUrl);
+      },
+      secondaryLabel: msg("btnRecheckConnection"),
+      onSecondary: () => {
+        void refresh();
+      },
+    });
   } else if (diag.state === "app_not_running") {
     elStatusDot.classList.add("warn");
     elStatusTitle.textContent = diag.hostVersion
@@ -779,5 +828,8 @@ elSettings.addEventListener("click", async () => {
   }
 });
 
-initStaticText();
-void refresh();
+void (async () => {
+  await ensureLocaleCatalog();
+  initStaticText();
+  await refresh();
+})();

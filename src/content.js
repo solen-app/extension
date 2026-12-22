@@ -65,6 +65,15 @@
 
   /** @type {WeakSet<HTMLMediaElement>} 明确触发过 EME / mediaKeys 的单个媒体元素 */
   const drmElements = new WeakSet();
+  /** @type {WeakMap<HTMLMediaElement, number>} 记录每个媒体元素最近一次加载/播放活跃时间戳 */
+  const mediaActiveAt = new WeakMap();
+
+  function markMediaActive(event) {
+    const target = event?.target;
+    if (target instanceof HTMLMediaElement) {
+      mediaActiveAt.set(target, Date.now());
+    }
+  }
 
   function reportDrm(keySystem, targetEl) {
     if (targetEl instanceof HTMLMediaElement) {
@@ -337,28 +346,23 @@
       }
       .bar {
         position: fixed;
-        pointer-events: none;
+        pointer-events: auto;
         display: inline-flex;
         align-items: center;
         gap: 4px;
         padding: 3px 5px;
         border-radius: 10px;
-        background: rgba(11, 14, 20, 0.86);
+        background: rgba(11, 14, 20, 0.84);
         border: 1px solid rgba(255, 255, 255, 0.14);
         backdrop-filter: blur(10px);
         -webkit-backdrop-filter: blur(10px);
-        opacity: 0;
-        transform: translateY(-2px);
+        opacity: 0.82;
+        transform: translateY(0);
         transition: opacity 150ms ease, transform 150ms ease, border-color 150ms ease;
         user-select: none;
         box-sizing: border-box;
       }
-      .bar.visible, .bar.active {
-        opacity: 0.94;
-        pointer-events: auto;
-        transform: translateY(0);
-      }
-      .bar.visible:hover, .bar.active {
+      .bar.visible, .bar:hover, .bar.active {
         opacity: 1;
         border-color: rgba(56, 189, 248, 0.45);
       }
@@ -597,7 +601,108 @@
     };
   }
 
-  function resolveCandidatesForVideo(video) {
+  const GENERIC_MEDIA_TOKENS = new Set([
+    "video",
+    "videos",
+    "audio",
+    "media",
+    "stream",
+    "streams",
+    "playlist",
+    "master",
+    "index",
+    "manifest",
+    "poster",
+    "thumb",
+    "thumbnail",
+    "preview",
+    "default",
+    "content",
+    "uploads",
+    "static",
+    "assets",
+    "public",
+    "images",
+    "image",
+  ]);
+
+  function extractMediaIdTokens(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return [];
+    let target = text;
+    try {
+      const parsed = new URL(text);
+      target = `${parsed.pathname} ${parsed.search}`;
+    } catch {
+      // 非完整 URL 时按原始字符串提取
+    }
+    const tokens = new Set();
+    for (const match of target.matchAll(/[A-Za-z0-9_-]{8,}/g)) {
+      const seg = match[0];
+      const lower = seg.toLowerCase();
+      if (GENERIC_MEDIA_TOKENS.has(lower) || !/\d/.test(seg)) continue;
+      tokens.add(lower);
+      for (const part of lower.split(/[_-]+/)) {
+        if (part.length >= 8 && /\d/.test(part) && !GENERIC_MEDIA_TOKENS.has(part)) {
+          tokens.add(part);
+        }
+      }
+    }
+    return Array.from(tokens);
+  }
+
+  function collectVideoHintUrls(video) {
+    const hints = [];
+    if (video.poster) hints.push(video.poster);
+    for (const attr of ["data-video-id", "data-media-id", "data-poster", "data-src"]) {
+      const val = video.getAttribute(attr);
+      if (val) hints.push(val);
+    }
+    // 仅向上最多 3 层且容器内只包含当前 1 个 <video> 时，采集邻近封面图 <img src>
+    let parent = video.parentElement;
+    for (let depth = 0; depth < 3 && parent && parent !== document.body; depth++) {
+      if (parent.querySelectorAll("video").length !== 1) break;
+      for (const img of parent.querySelectorAll("img[src]")) {
+        const src = img.getAttribute("src") || img.currentSrc;
+        if (src && /^https?:\/\//i.test(src)) hints.push(src);
+      }
+      parent = parent.parentElement;
+    }
+    return hints;
+  }
+
+  function findCardPermalinkForVideo(video) {
+    const card = video.closest("article, [data-testid='tweet'], [role='article']");
+    if (!card || card.querySelectorAll("video").length !== 1) {
+      return null;
+    }
+    const pageOrigin = location.origin;
+    const candidates = [];
+    for (const a of card.querySelectorAll("a[href]")) {
+      const rawHref = a.getAttribute("href");
+      if (!rawHref) continue;
+      let abs;
+      try {
+        abs = new URL(rawHref, location.href);
+      } catch {
+        continue;
+      }
+      if ((abs.protocol !== "http:" && abs.protocol !== "https:") || abs.origin !== pageOrigin) {
+        continue;
+      }
+      if (abs.href.split("#")[0] === location.href.split("#")[0]) continue;
+      const p = abs.pathname;
+      const hasTimeChild = Boolean(a.querySelector("time"));
+      if (hasTimeChild || /\/(?:status|statuses|video|videos|watch|reel|reels|p|tv)\b/i.test(p)) {
+        candidates.push({ url: abs.href.split("#")[0], priority: hasTimeChild ? 2 : 1 });
+      }
+    }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.priority - a.priority);
+    return candidates[0].url;
+  }
+
+  function resolveCandidatesForVideo(video, allVideos = null) {
     const directUrls = extractMediaElementUrls(video);
     const directSet = new Set(directUrls);
     const known = Array.isArray(overlayState.media) ? overlayState.media : [];
@@ -617,13 +722,103 @@
         drm: true,
         drmSystem: matchedDrmItem?.drmSystem || overlayState.drmSystem || "DRM",
         downloadable: [],
+        qualityOptions: [],
+        cardPermalink: null,
       };
     }
 
-    const downloadable = known
-      .filter((item) => item && item.status === "supported" && !item.drm && item.downloadable !== false)
-      .filter((item) => directSet.has(item.url) || (!directSet.size && document.querySelectorAll("video").length === 1))
-      .slice();
+    const peerVideos = Array.isArray(allVideos) ? allVideos : Array.from(document.querySelectorAll("video"));
+    const otherDirectUrls = new Set();
+    for (const peer of peerVideos) {
+      if (peer === video) continue;
+      for (const peerUrl of extractMediaElementUrls(peer)) {
+        if (!directSet.has(peerUrl)) {
+          otherDirectUrls.add(peerUrl);
+        }
+      }
+    }
+
+    const supportedPool = known.filter(
+      (item) => item && item.status === "supported" && !item.drm && item.downloadable !== false,
+    );
+    let downloadable = [];
+    if (directSet.size > 0) {
+      downloadable = supportedPool.filter((item) => directSet.has(item.url));
+    } else {
+      const unowned = supportedPool.filter((item) => !otherDirectUrls.has(item.url));
+      if (peerVideos.length <= 1 || unowned.length <= 1) {
+        downloadable = unowned.slice();
+      } else {
+        // 多视频信息流精准归属：1) 媒体 ID Token -> 2) 分辨率+时长 -> 3) 播放/加载时间窗口
+        const hintTokens = new Set();
+        for (const hint of collectVideoHintUrls(video)) {
+          for (const tok of extractMediaIdTokens(hint)) {
+            hintTokens.add(tok);
+          }
+        }
+        if (hintTokens.size > 0) {
+          downloadable = unowned.filter((item) =>
+            extractMediaIdTokens(item.url).some((tok) => hintTokens.has(tok)),
+          );
+        }
+        if (downloadable.length === 0) {
+          const vw = video.videoWidth || 0;
+          const vh = video.videoHeight || 0;
+          const vDur = Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : null;
+          if ((vw > 0 && vh > 0) || vDur !== null) {
+            const scored = unowned.map((item) => {
+              let score = 0;
+              if (vDur !== null && Number.isFinite(item.durationSec) && item.durationSec > 0) {
+                const diff = Math.abs(Math.round(item.durationSec) - vDur);
+                if (diff <= 1) score += 6;
+                else if (diff <= 3) score += 3;
+                else score -= 4;
+              }
+              if (vw > 0 && vh > 0) {
+                const variants = Array.isArray(item.variants) ? item.variants : [];
+                const exact =
+                  (item.width === vw && item.height === vh) ||
+                  variants.some((v) => v && v.width === vw && v.height === vh);
+                const shortSide = Math.min(vw, vh);
+                const shortMatch =
+                  !exact &&
+                  (Math.min(item.width || 0, item.height || 0) === shortSide ||
+                    variants.some((v) => v && v.width > 0 && v.height > 0 && Math.min(v.width, v.height) === shortSide));
+                if (exact) score += 5;
+                else if (shortMatch) score += 2;
+              }
+              return { item, score };
+            });
+            const bestScore = Math.max(...scored.map((s) => s.score));
+            if (bestScore >= 5) {
+              const winners = scored.filter((s) => s.score === bestScore).map((s) => s.item);
+              if (winners.length === 1) {
+                downloadable = winners;
+              }
+            }
+          }
+        }
+        if (downloadable.length === 0) {
+          const activeAt = mediaActiveAt.get(video) || 0;
+          if (activeAt > 0) {
+            let bestItem = null;
+            let bestDelta = 4000;
+            for (const item of unowned) {
+              const seenAt = Number(item.seenAt || 0);
+              if (seenAt <= 0) continue;
+              const delta = Math.abs(seenAt - activeAt);
+              if (delta <= bestDelta) {
+                bestDelta = delta;
+                bestItem = item;
+              }
+            }
+            if (bestItem) {
+              downloadable = [bestItem];
+            }
+          }
+        }
+      }
+    }
 
     // 仅对后台尚未收录且命中可下载白名单（排除 FLV / 切片 / 未知格式）的直链补充候选；
     // 已在 knownByUrl 中标记为 drm 或 detected-only 的条目绝不允许伪装为 supported。
@@ -670,7 +865,8 @@
       downloadable,
       overlayState.canSelectMasterQuality,
     );
-    return { drm: false, drmSystem: null, downloadable, qualityOptions };
+    const cardPermalink = downloadable.length === 0 ? findCardPermalinkForVideo(video) : null;
+    return { drm: false, drmSystem: null, downloadable, qualityOptions, cardPermalink };
   }
 
   function buildQualityOptionsForCandidates(downloadableItems, allowMasterQualityHint = false) {
@@ -817,6 +1013,12 @@
       setEntryFeedback(entry, `${msg("overlaySent", undefined, "Sent to Solen")}${suffix}`, false);
     } else if (reply && reply.code === "app-not-running") {
       setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
+    } else if (reply && reply.code === "host-forbidden") {
+      setEntryFeedback(
+        entry,
+        msg("overlayErrorHostForbidden", undefined, "Update Solen desktop to v0.7.7+"),
+        true,
+      );
     } else {
       setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
     }
@@ -942,6 +1144,12 @@
               setEntryFeedback(entry, msg("btnBatchSent", undefined, "Sent to batch preview"), false);
             } else if (reply && reply.code === "app-not-running") {
               setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
+            } else if (reply && reply.code === "host-forbidden") {
+              setEntryFeedback(
+                entry,
+                msg("overlayErrorHostForbidden", undefined, "Update Solen desktop to v0.7.7+"),
+                true,
+              );
             } else {
               setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
             }
@@ -950,6 +1158,37 @@
           menu.appendChild(batchWrap);
         }
       }
+    } else if (candidates.cardPermalink) {
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn primary";
+      dlBtn.dataset.role = "overlay-download-permalink";
+      dlBtn.textContent = msg("overlayBtnDownload", undefined, "Download with Solen");
+      dlBtn.addEventListener("click", async (ev) => {
+        if (!ev.isTrusted) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+        entry.menuOpen = false;
+        dlBtn.disabled = true;
+        const reply = await sendBg({
+          type: "overlay_download_permalink",
+          url: candidates.cardPermalink,
+        });
+        if (reply && reply.ok && reply.accepted) {
+          setEntryFeedback(entry, msg("overlaySent", undefined, "Sent to Solen"), false);
+        } else if (reply && reply.code === "app-not-running") {
+          setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
+        } else if (reply && reply.code === "host-forbidden") {
+          setEntryFeedback(
+            entry,
+            msg("overlayErrorHostForbidden", undefined, "Update Solen desktop to v0.7.7+"),
+            true,
+          );
+        } else {
+          setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
+        }
+      });
+      bar.appendChild(dlBtn);
     }
 
     const divider = document.createElement("span");
@@ -983,7 +1222,7 @@
     const optsSig = candidates.qualityOptions
       .map((o) => `${o.key}|${o.bandwidth || ""}|${o.sizeBytes || ""}|${o.durationSec || ""}|${o.format || ""}`)
       .join(";");
-    return `${overlayState.canSelectMasterQuality ? "1" : "0"}|${candidates.drm ? "1" : "0"}|${candidates.drmSystem || ""}|${entry.menuOpen ? "1" : "0"}|${entry.selectedOptionKey}|${entry.feedbackText}|${entry.feedbackErr ? "1" : "0"}|${optsSig}`;
+    return `${overlayState.canSelectMasterQuality ? "1" : "0"}|${candidates.drm ? "1" : "0"}|${candidates.drmSystem || ""}|${candidates.cardPermalink || ""}|${entry.menuOpen ? "1" : "0"}|${entry.selectedOptionKey}|${entry.feedbackText}|${entry.feedbackErr ? "1" : "0"}|${optsSig}`;
   }
 
   function syncVideoOverlays() {
@@ -998,8 +1237,8 @@
     for (const video of videos) {
       const pos = computeVideoOverlayPosition(video);
       if (!pos) continue;
-      const candidates = resolveCandidatesForVideo(video);
-      if (!candidates.drm && candidates.downloadable.length === 0) {
+      const candidates = resolveCandidatesForVideo(video, videos);
+      if (!candidates.drm && candidates.downloadable.length === 0 && !candidates.cardPermalink) {
         continue;
       }
       const layer = ensureOverlayHost();
@@ -1080,17 +1319,24 @@
     syncRaf = window.requestAnimationFrame(syncVideoOverlays);
   }
 
+  let overlayInitInFlight = false;
+
   async function initOverlayState() {
-    if (overlayState.initialized) return;
-    overlayState.initialized = true;
-    const res = await sendBg({ type: "overlay_get_state", pageUrl: location.href });
-    if (res && res.ok) {
-      overlayState.enabled = Boolean(res.enabled);
-      overlayState.canSelectMasterQuality = Boolean(res.canSelectMasterQuality);
-      overlayState.drmDetected = Boolean(res.drmDetected);
-      overlayState.drmSystem = res.drmSystem || null;
-      overlayState.media = Array.isArray(res.media) ? res.media : [];
-      scheduleOverlaySync();
+    if (overlayState.initialized || overlayInitInFlight) return;
+    overlayInitInFlight = true;
+    try {
+      const res = await sendBg({ type: "overlay_get_state", pageUrl: location.href });
+      if (res && res.ok) {
+        overlayState.initialized = true;
+        overlayState.enabled = Boolean(res.enabled);
+        overlayState.canSelectMasterQuality = Boolean(res.canSelectMasterQuality);
+        overlayState.drmDetected = Boolean(res.drmDetected);
+        overlayState.drmSystem = res.drmSystem || null;
+        overlayState.media = Array.isArray(res.media) ? res.media : [];
+        scheduleOverlaySync();
+      }
+    } finally {
+      overlayInitInFlight = false;
     }
   }
 
@@ -1158,6 +1404,12 @@
       return false;
     }
     if (message.type === "overlay_media_updated") {
+      if (typeof message.enabled === "boolean") {
+        overlayState.enabled = message.enabled;
+        overlayState.initialized = true;
+      } else if (!overlayState.initialized) {
+        void initOverlayState();
+      }
       overlayState.drmDetected = Boolean(message.drmDetected);
       overlayState.drmSystem = message.drmSystem || null;
       if (typeof message.canSelectMasterQuality === "boolean") {
@@ -1171,10 +1423,36 @@
     return false;
   });
 
+  let domScanTimer = 0;
+
+  function scheduleDomMediaScan() {
+    if (domScanTimer) return;
+    domScanTimer = window.setTimeout(() => {
+      domScanTimer = 0;
+      scanDomMedia();
+    }, 120);
+  }
+
+  function mutationHasMediaNode(mutations) {
+    for (const m of mutations) {
+      for (const node of m.addedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const el = /** @type {Element} */ (node);
+        if (el.tagName === "VIDEO" || el.tagName === "AUDIO" || el.querySelector?.("video, audio")) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function startObservers() {
     scanDomMedia();
     void initOverlayState();
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((mutations) => {
+      if (mutationHasMediaNode(mutations)) {
+        scheduleDomMediaScan();
+      }
       scheduleOverlaySync();
     });
     if (document.documentElement) {
@@ -1201,17 +1479,15 @@
       },
       true,
     );
-    window.addEventListener(
-      "mousemove",
-      (ev) => {
-        lastPointerX = ev.clientX;
-        lastPointerY = ev.clientY;
-        if (videoOverlays.size > 0) {
-          syncPointerHoverAt(ev.clientX, ev.clientY);
-        }
-      },
-      { passive: true, capture: true },
-    );
+    const handlePointerMove = (ev) => {
+      lastPointerX = ev.clientX;
+      lastPointerY = ev.clientY;
+      if (videoOverlays.size > 0) {
+        syncPointerHoverAt(ev.clientX, ev.clientY);
+      }
+    };
+    window.addEventListener("pointermove", handlePointerMove, { passive: true, capture: true });
+    window.addEventListener("mousemove", handlePointerMove, { passive: true, capture: true });
     function resetPointerAndCloseMenus() {
       lastPointerX = -1;
       lastPointerY = -1;
@@ -1248,6 +1524,13 @@
   } else {
     startObservers();
   }
-  document.addEventListener("loadedmetadata", scanDomMedia, true);
-  document.addEventListener("play", scanDomMedia, true);
+  document.addEventListener("loadstart", markMediaActive, true);
+  document.addEventListener("loadedmetadata", (ev) => {
+    markMediaActive(ev);
+    scanDomMedia();
+  }, true);
+  document.addEventListener("play", (ev) => {
+    markMediaActive(ev);
+    scanDomMedia();
+  }, true);
 })();

@@ -83,6 +83,7 @@ def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_pa
             assert "shared/cookies.js" in names
             assert "shared/onboarding.js" in names
             assert "shared/overlay.js" in names
+            assert "shared/i18n.js" in names
             assert "popup/popup.html" in names
             assert "_locales/zh_CN/messages.json" in names
             assert "_locales/zh_TW/messages.json" in names
@@ -1633,7 +1634,22 @@ assert.equal(dExtOld.currentVersion, "v0.8.0");
 assert.equal(dExtOld.requiredVersion, "v0.9.0");
 assert.equal(dExtOld.primaryUrl, "https://solenapp.org/zh/extensions/firefox");
 
-// 5. 正常就绪
+// 5. 宿主拒绝连接（扩展 ID 不在旧桌面端白名单）
+const dForbidden = diagnoseHostStatus({{
+  host: {{
+    reachable: false,
+    appRunning: false,
+    lastError: "Access to the specified native messaging host is forbidden.",
+  }},
+  platformOs: "mac",
+  browser: "chrome",
+  uiLanguage: "zh-CN",
+}});
+assert.equal(dForbidden.state, "host_forbidden");
+assert.equal(dForbidden.canSwitchPortableGuide, false);
+assert.equal(dForbidden.primaryUrl, "https://solenapp.org/zh/download");
+
+// 6. 正常就绪
 const dReady = diagnoseHostStatus({{
   host: {{ reachable: true, appRunning: true, hostVersion: "0.8.0", minExtensionVersion: "0.7.1" }},
   extensionVersion: "0.8.0",
@@ -1647,3 +1663,168 @@ assert.equal(dReady.state, "ready");
         check=False,
     )
     assert result.returncode == 0, f"四态引导诊断单元测试失败：{result.stderr}"
+
+
+def test_i18n_locale_normalization_and_media_fragment_and_attribution() -> None:
+    """验证多语言标签归一化、极小 MP4 碎片过滤（保留 HLS/DASH 清单）及多视频悬浮窗精准归属。"""
+    node = shutil.which("node")
+    assert node is not None, "测试需要本机安装 Node.js"
+    i18n_url = (browser_ext.EXT_SRC / "shared" / "i18n.js").as_uri()
+    media_url = (browser_ext.EXT_SRC / "shared" / "media.js").as_uri()
+    overlay_url = (browser_ext.EXT_SRC / "shared" / "overlay.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ formatCatalogMessage, normalizeUiLocale }} from {json.dumps(i18n_url)};
+import {{ evaluateObservedMediaSize, parseContentRangeTotal }} from {json.dumps(media_url)};
+import {{ extractMediaIdTokens, matchMediaForVideoElement }} from {json.dumps(overlay_url)};
+
+// 1. i18n locale 归一化覆盖简体 / 繁体 / 英文全变体
+assert.equal(normalizeUiLocale("zh-CN"), "zh_CN");
+assert.equal(normalizeUiLocale("zh_CN"), "zh_CN");
+assert.equal(normalizeUiLocale("zh-Hans-CN"), "zh_CN");
+assert.equal(normalizeUiLocale("zh-Hans"), "zh_CN");
+assert.equal(normalizeUiLocale("zh-SG"), "zh_CN");
+assert.equal(normalizeUiLocale("zh"), "zh_CN");
+assert.equal(normalizeUiLocale("zh-TW"), "zh_TW");
+assert.equal(normalizeUiLocale("zh_TW"), "zh_TW");
+assert.equal(normalizeUiLocale("zh-HK"), "zh_TW");
+assert.equal(normalizeUiLocale("zh-Hant"), "zh_TW");
+assert.equal(normalizeUiLocale("zh-Hant-TW"), "zh_TW");
+assert.equal(normalizeUiLocale("en-US"), "en");
+assert.equal(normalizeUiLocale("en"), "en");
+assert.equal(normalizeUiLocale("ja-JP"), "en");
+assert.equal(normalizeUiLocale(""), "en");
+
+const formatted = formatCatalogMessage(
+  {{
+    mediaSummary: {{
+      message: "识别到 $TOTAL$ 项 · 可下载 $DOWNLOADABLE$ 项",
+      placeholders: {{ total: {{ content: "$1" }}, downloadable: {{ content: "$2" }} }},
+    }},
+  }},
+  "mediaSummary",
+  ["9", "7"],
+);
+assert.equal(formatted, "识别到 9 项 · 可下载 7 项");
+
+// 2. Content-Range 解析与极小 MP4 init/Range 碎片过滤（绝不误杀 .m3u8 / .mpd）
+assert.equal(parseContentRangeTotal("bytes 0-748/5242880"), 5242880);
+assert.equal(parseContentRangeTotal("bytes 0-748/*"), null);
+assert.equal(parseContentRangeTotal(""), null);
+
+// 极小 749 B / 825 B MP4 片段（200 或 206）必须被过滤
+assert.equal(
+  evaluateObservedMediaSize({{ format: "MP4", statusCode: 200, contentLength: 749 }}).ignore,
+  true,
+);
+assert.equal(
+  evaluateObservedMediaSize({{
+    format: "MP4",
+    statusCode: 206,
+    contentLength: 825,
+    contentRange: "bytes 0-824/825",
+  }}).ignore,
+  true,
+);
+assert.equal(
+  evaluateObservedMediaSize({{
+    format: "MP4",
+    statusCode: 206,
+    contentLength: 749,
+    contentRange: "bytes 0-748/*",
+  }}).ignore,
+  true,
+);
+// 206 Range 探测指向真实 5.2 MB 视频时，保留且修正 sizeBytes 为完整总大小
+const rangeBig = evaluateObservedMediaSize({{
+  format: "MP4",
+  statusCode: 206,
+  contentLength: 749,
+  contentRange: "bytes 0-748/5242880",
+}});
+assert.equal(rangeBig.ignore, false);
+assert.equal(rangeBig.sizeBytes, 5242880);
+
+// 合法 490 B HLS / DASH 清单绝不被字节数误杀
+const smallHls = evaluateObservedMediaSize({{ format: "HLS", statusCode: 200, contentLength: 490 }});
+assert.equal(smallHls.ignore, false);
+assert.equal(smallHls.sizeBytes, 490);
+const smallDash = evaluateObservedMediaSize({{ format: "DASH", statusCode: 200, contentLength: 620 }});
+assert.equal(smallDash.ignore, false);
+assert.equal(smallDash.sizeBytes, 620);
+
+// 3. 多视频信息流精准归属：按 poster 媒体 ID / 分辨率+时长 / 活跃时间精确归属，不倾倒全页全部流
+const tokens = extractMediaIdTokens("https://pbs.twimg.com/ext_tw_video_thumb/1876543210987654321/pu/img/abc.jpg");
+assert.equal(tokens.includes("1876543210987654321"), true);
+
+const feedPool = [
+  {{
+    url: "https://video.twimg.com/ext_tw_video/1876543210987654321/pu/pl/v1.m3u8",
+    format: "HLS",
+    status: "supported",
+    downloadable: true,
+    drm: false,
+    width: 1280,
+    height: 720,
+    durationSec: 32,
+    seenAt: 10000,
+  }},
+  {{
+    url: "https://video.twimg.com/ext_tw_video/2987654321098765432/pu/pl/v2.m3u8",
+    format: "HLS",
+    status: "supported",
+    downloadable: true,
+    drm: false,
+    width: 1920,
+    height: 1080,
+    durationSec: 95,
+    seenAt: 20000,
+  }},
+  {{
+    url: "https://video.twimg.com/ext_tw_video/3098765432109876543/pu/pl/v3.m3u8",
+    format: "HLS",
+    status: "supported",
+    downloadable: true,
+    drm: false,
+    width: 720,
+    height: 1280,
+    durationSec: 14,
+    seenAt: 30000,
+  }},
+];
+
+// 3a. poster 媒体 ID 精准匹配只返回对应 1 条流
+const mByToken = matchMediaForVideoElement(
+  {{
+    videoCount: 3,
+    hintUrls: ["https://pbs.twimg.com/ext_tw_video_thumb/2987654321098765432/pu/img/thumb.jpg"],
+  }},
+  feedPool,
+);
+assert.equal(mByToken.length, 1);
+assert.equal(mByToken[0].url, feedPool[1].url);
+
+// 3b. 无 poster 但分辨率 + 时长唯一匹配只返回对应 1 条流
+const mByMeta = matchMediaForVideoElement(
+  {{
+    videoCount: 3,
+    videoWidth: 720,
+    videoHeight: 1280,
+    durationSec: 14,
+  }},
+  feedPool,
+);
+assert.equal(mByMeta.length, 1);
+assert.equal(mByMeta[0].url, feedPool[2].url);
+
+// 3c. 无法唯一归属时返回空，绝不把全页 3 条流全部塞入单个悬浮窗
+const mAmbiguous = matchMediaForVideoElement({{ videoCount: 3 }}, feedPool);
+assert.equal(mAmbiguous.length, 0);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"i18n / 碎片过滤 / 多视频归属单元测试失败：{result.stderr}"

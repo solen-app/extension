@@ -27,6 +27,77 @@ const FORMAT_RULES = [
 const SEGMENT_EXT_RE = /\.(m4s|cmfv|cmfa|cmft|ts)(\?|#|$)/i;
 const INIT_SEGMENT_RE = /(?:^|[/_-])(init|seg|chunk|frag)[_-]?\d*\.(mp4|m4s|m4v|m4a)(\?|#|$)/i;
 
+// 二进制音视频容器（非 HLS/DASH 文本清单）最小有效体积阈值（8 KiB），
+// 用于滤除 fMP4 init segment（ftyp+moov 通常 500 B–4 KB）与微小 Range 探测响应。
+export const MIN_BINARY_MEDIA_BYTES = 8192;
+const MANIFEST_FORMATS = new Set(["HLS", "DASH"]);
+
+/**
+ * 解析 HTTP `Content-Range` 响应头中的完整资源总字节数（例如 `bytes 0-748/5242880` -> `5242880`）。
+ * 总大小为 `*` 或格式非法时返回 `null`。
+ *
+ * @param {string | null | undefined} headerValue
+ * @returns {number | null}
+ */
+export function parseContentRangeTotal(headerValue) {
+  const raw = String(headerValue || "").trim();
+  if (!raw) {
+    return null;
+  }
+  const match = raw.match(/^bytes\s+(?:\d+-\d+|\*)\/(\d+)$/i);
+  if (!match) {
+    return null;
+  }
+  const total = Number(match[1]);
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+/**
+ * 评估网络嗅探响应的大小元信息，决定是否应过滤极小二进制分片/初始化片段并计算准确的完整大小。
+ * - `HLS` / `DASH` 文本清单天然只有几百字节，永不按体积过滤；
+ * - 二进制容器媒体优先采用 `Content-Range` 中的完整文件总大小，避免把 206 分片 `Content-Length` 误当完整大小；
+ * - 完整大小明确小于 `MIN_BINARY_MEDIA_BYTES`（如 749 B / 825 B 的 fMP4 init 片段）或无总大小的极小 206 探测响应予以过滤。
+ *
+ * @param {{
+ *   format: string,
+ *   statusCode?: number,
+ *   contentLength?: number | null,
+ *   contentRange?: string | null,
+ * }} info
+ * @returns {{ ignore: boolean, sizeBytes: number | null }}
+ */
+export function evaluateObservedMediaSize({
+  format,
+  statusCode = 200,
+  contentLength = null,
+  contentRange = "",
+}) {
+  const validContentLength =
+    Number.isFinite(contentLength) && Number(contentLength) > 0 ? Number(contentLength) : null;
+  if (MANIFEST_FORMATS.has(String(format || "").toUpperCase())) {
+    return { ignore: false, sizeBytes: validContentLength };
+  }
+  const rangeTotal = parseContentRangeTotal(contentRange);
+  if (statusCode === 206) {
+    if (rangeTotal !== null) {
+      if (rangeTotal < MIN_BINARY_MEDIA_BYTES) {
+        return { ignore: true, sizeBytes: null };
+      }
+      return { ignore: false, sizeBytes: rangeTotal };
+    }
+    // 206 无有效 Content-Range 总大小时，极小分片响应视为探测碎片过滤，大响应保留但不明标不完整大小
+    if (validContentLength !== null && validContentLength < MIN_BINARY_MEDIA_BYTES) {
+      return { ignore: true, sizeBytes: null };
+    }
+    return { ignore: false, sizeBytes: null };
+  }
+  const effectiveSize = rangeTotal ?? validContentLength;
+  if (effectiveSize !== null && effectiveSize < MIN_BINARY_MEDIA_BYTES) {
+    return { ignore: true, sizeBytes: null };
+  }
+  return { ignore: false, sizeBytes: effectiveSize };
+}
+
 // 已知 DRM KeySystem / UUID 特征
 const DRM_HLS_RE = /#EXT-X-KEY:[^\n]*(METHOD\s*=\s*SAMPLE-AES(?:-[A-Z0-9-]+)?|KEYFORMAT\s*=\s*"(?:urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|com\.apple\.streamingkeydelivery|com\.microsoft\.playready)[^"]*")/i;
 const DRM_MPD_CONTENT_PROTECTION_RE = /<(?:\w+:)?ContentProtection\b[^>]*>/gi;

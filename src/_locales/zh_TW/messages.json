@@ -192,6 +192,10 @@
     "message": "Solen 未執行",
     "description": "Error text in floating overlay when Solen desktop is not running"
   },
+  "overlayErrorHostForbidden": {
+    "message": "請升級 Solen 桌面端至 v0.7.7+",
+    "description": "Error text in floating overlay when native host forbids current extension ID"
+  },
   "batchNoLinks": {
     "message": "目前頁面或選取範圍未找到可下載連結",
     "description": "Feedback when Download all links finds no valid links"
@@ -379,5 +383,13 @@
   "btnUpdateExtension": {
     "message": "更新瀏覽器擴充功能",
     "description": "Open official browser extension update page"
+  },
+  "statusHostForbiddenTitle": {
+    "message": "Solen 桌面端拒絕連線",
+    "description": "Status title when native messaging host exists but rejects current extension ID"
+  },
+  "statusHostForbiddenDetail": {
+    "message": "已偵測到本機 Solen 桌面端，但目前擴充功能 ID 不在其允許清單中。請將 Solen 桌面端升級至 v0.7.7 或更新版本；若為手動載入離線包，請使用含固定 ID 的 chromium 套件而非 chromium-store 套件。",
+    "description": "Guidance when native messaging returns forbidden"
   }
 }
