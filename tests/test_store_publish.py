@@ -91,7 +91,7 @@ def _start_mock_server(state: _MockStoreState) -> tuple[http.server.ThreadingHTT
 
             if self.path.endswith("/submissions/draft/package"):
                 assert hdrs.get("authorization") == "ApiKey secret-key"
-                assert hdrs.get("x-client-id") == "edge-client-1"
+                assert hdrs.get("x-clientid") == "edge-client-1"
                 if state.edge_mode == "in_review":
                     self._send_json(409, {"message": "Submission is currently InReview"})
                     return
