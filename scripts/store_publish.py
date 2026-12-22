@@ -169,7 +169,7 @@ def publish_edge(
     base = api_base.rstrip("/")
     auth_headers = {
         "Authorization": f"ApiKey {api_key}",
-        "X-Client-ID": client_id,
+        "X-ClientID": client_id,
     }
     upload_url = f"{base}/products/{urllib.parse.quote(product_id, safe='')}/submissions/draft/package"
     upload_status, upload_headers, upload_body = _http_request(

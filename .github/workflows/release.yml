@@ -236,6 +236,8 @@ jobs:
           PYTHONPATH=scripts uv run --no-sync python "$script_path" publish-listed --store-dir store
 
       - name: 自动发布至 Microsoft Edge Add-ons 商店（配置 EDGE_* Secrets 时）
+        id: publish_edge
+        continue-on-error: true
         if: >-
           steps.meta.outputs.release_tag != '' &&
           (github.event_name == 'push' || inputs.publish_edge != false)
@@ -261,6 +263,8 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes.md"
 
       - name: 自动发布至 Chrome Web Store 商店（配置 CHROME_* Secrets 时）
+        id: publish_chrome
+        continue-on-error: true
         if: >-
           steps.meta.outputs.release_tag != '' &&
           (github.event_name == 'push' || inputs.publish_chrome != false)
@@ -285,3 +289,9 @@ jobs:
           fi
           uv run --no-sync python "$publish_script" chrome \
             --zip "dist/release/solen-extension-chromium-store-${VERSION}.zip"
+
+      - name: 汇总官方商店自动发布结果
+        if: steps.publish_edge.outcome == 'failure' || steps.publish_chrome.outcome == 'failure'
+        run: |
+          echo "::error title=部分官方商店自动发布失败::Edge=${{ steps.publish_edge.outcome }} Chrome=${{ steps.publish_chrome.outcome }}，请展开上方对应商店步骤日志排查。"
+          exit 1
