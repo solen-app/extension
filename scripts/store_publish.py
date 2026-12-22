@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, cast
 
 DEFAULT_EDGE_API_BASE = "https://api.addons.microsoftedge.microsoft.com/v1"
-DEFAULT_EDGE_PRODUCT_ID = "0RDCKBC81HZ8"
+DEFAULT_EDGE_PRODUCT_ID = "09290f4f-1153-45ab-a9d6-82b9deb78a58"
 
 DEFAULT_CHROME_API_BASE = "https://chromewebstore.googleapis.com"
 DEFAULT_CHROME_TOKEN_URL = "https://oauth2.googleapis.com/token"
