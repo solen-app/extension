@@ -40,6 +40,7 @@ REQUIRED_SHARED_MODULES = (
     "overlay.js",
     "cookies.js",
     "onboarding.js",
+    "i18n.js",
 )
 REQUIRED_PERMISSIONS = (
     "alarms",

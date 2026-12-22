@@ -192,6 +192,10 @@
     "message": "Solen is not running",
     "description": "Error text in floating overlay when Solen desktop is not running"
   },
+  "overlayErrorHostForbidden": {
+    "message": "Update Solen desktop to v0.7.7+",
+    "description": "Error text in floating overlay when native host forbids current extension ID"
+  },
   "batchNoLinks": {
     "message": "No downloadable links found on this page or selection",
     "description": "Feedback when Download all links finds no valid links"
@@ -379,5 +383,13 @@
   "btnUpdateExtension": {
     "message": "Update extension",
     "description": "Open official browser extension update page"
+  },
+  "statusHostForbiddenTitle": {
+    "message": "Solen desktop rejected connection",
+    "description": "Status title when native messaging host exists but rejects current extension ID"
+  },
+  "statusHostForbiddenDetail": {
+    "message": "Solen desktop is installed, but this extension ID is not in its allowlist. Update Solen desktop to v0.7.7 or newer; if loading unpacked manually, use the fixed-ID chromium package instead of chromium-store.",
+    "description": "Guidance when native messaging returns forbidden"
   }
 }

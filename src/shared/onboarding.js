@@ -1,10 +1,11 @@
 // 未安装 / 未启动桌面端的四态诊断判定与官网直达链接生成纯函数。
 //
-// 四类未就绪状态（加正常就绪态 "ready"）：
+// 五类未就绪状态（加正常就绪态 "ready"）：
 // 1. "not_installed"：尚未安装桌面端（提供对应系统官网直达安装包与下载页入口）；
-// 2. "app_not_running"：桌面端已安装并注册 Native Messaging，但主实例未运行；
-// 3. "windows_portable_unregistered"：Windows 便携版尚未完成首次宿主注册或移动目录后路径失效；
-// 4. "version_outdated"：桌面端版本或浏览器扩展版本低于最低兼容线。
+// 2. "host_forbidden"：本机已注册桌面端 Native Messaging 宿主，但当前扩展 ID 未在宿主白名单中；
+// 3. "app_not_running"：桌面端已安装并注册 Native Messaging，但主实例未运行；
+// 4. "windows_portable_unregistered"：Windows 便携版尚未完成首次宿主注册或移动目录后路径失效；
+// 5. "version_outdated"：桌面端版本或浏览器扩展版本低于最低兼容线。
 
 import {
   EXTENSION_VERSION,
@@ -158,6 +159,21 @@ export function isOfficialGuideUrl(rawUrl) {
 }
 
 /**
+ * 识别浏览器因当前扩展 ID 不在宿主 `allowed_origins` / `allowed_extensions` 白名单而拒绝连接的错误
+ * （常见于商店版扩展连接尚未包含商店 ID 的旧版桌面端，或用户手动加载了无 `key` 的 `chromium-store` 包）。
+ *
+ * @param {string | null | undefined} lastError
+ * @returns {boolean}
+ */
+export function isNativeHostForbiddenError(lastError) {
+  const text = String(lastError || "");
+  if (!text) return false;
+  return /Access to the specified native messaging host is forbidden|native messaging host is forbidden/i.test(
+    text,
+  );
+}
+
+/**
  * 识别 Windows 下 Native Messaging 清单已写入但目标程序路径失效/启动失败的特征
  * （常见于便携版移动目录后未重新在设置中点击注册）。
  *
@@ -185,7 +201,7 @@ export function isWindowsHostStartupFailure(lastError) {
  *   portableMode?: boolean,
  * }} [input]
  * @returns {{
- *   state: "ready" | "not_installed" | "app_not_running" | "windows_portable_unregistered" | "version_outdated",
+ *   state: "ready" | "not_installed" | "host_forbidden" | "app_not_running" | "windows_portable_unregistered" | "version_outdated",
  *   platformOs: "mac" | "win" | "linux",
  *   outdatedSide: "host" | "extension" | null,
  *   currentVersion: string,
@@ -263,6 +279,21 @@ export function diagnoseHostStatus(input = {}) {
       requiredVersion: formatVersionLabel(minExtRequired),
       hostVersion: hostVer,
       primaryUrl: "",
+      directInstallerUrl: urls.directInstallerUrl,
+      downloadPageUrl: urls.downloadPageUrl,
+      canSwitchPortableGuide: false,
+    };
+  }
+
+  if (host.code === "host-forbidden" || isNativeHostForbiddenError(host.lastError)) {
+    return {
+      state: "host_forbidden",
+      platformOs: urls.platformOs,
+      outdatedSide: null,
+      currentVersion: formatVersionLabel(extVer),
+      requiredVersion: "v0.7.7",
+      hostVersion: "",
+      primaryUrl: urls.downloadPageUrl,
       directInstallerUrl: urls.directInstallerUrl,
       downloadPageUrl: urls.downloadPageUrl,
       canSwitchPortableGuide: false,

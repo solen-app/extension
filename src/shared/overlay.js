@@ -467,6 +467,191 @@ export function buildOverlayQualityOptions(downloadableItems, options = {}) {
   return deduped;
 }
 
+const GENERIC_MEDIA_TOKENS = new Set([
+  "video",
+  "videos",
+  "audio",
+  "media",
+  "stream",
+  "streams",
+  "playlist",
+  "master",
+  "index",
+  "manifest",
+  "poster",
+  "thumb",
+  "thumbnail",
+  "preview",
+  "default",
+  "content",
+  "uploads",
+  "static",
+  "assets",
+  "public",
+  "images",
+  "image",
+]);
+
+/**
+ * 从 URL 或属性字符串中提取具有区分度的媒体 ID Token（长度 >= 8 的数字串或含数字的字母数字混合串），
+ * 用于在多视频信息流页面中将 `<video poster>` / 邻近缩略图与网络嗅探流精确配对。
+ *
+ * @param {string | null | undefined} raw
+ * @returns {string[]}
+ */
+export function extractMediaIdTokens(raw) {
+  const text = String(raw || "").trim();
+  if (!text) {
+    return [];
+  }
+  let target = text;
+  try {
+    const parsed = new URL(text);
+    target = `${parsed.pathname} ${parsed.search}`;
+  } catch {
+    // 非完整 URL 时直接按原始字符串提取
+  }
+  const tokens = new Set();
+  for (const match of target.matchAll(/[A-Za-z0-9_-]{8,}/g)) {
+    const seg = match[0];
+    const lower = seg.toLowerCase();
+    if (GENERIC_MEDIA_TOKENS.has(lower)) continue;
+    // 至少包含数字（纯英文长单词如 "ext_tw_video_thumb" 不是唯一媒体 ID）
+    if (!/\d/.test(seg)) continue;
+    tokens.add(lower);
+    // 同时拆分下划线/连字符子段，提取其中的长数字/混合 ID
+    for (const part of lower.split(/[_-]+/)) {
+      if (part.length >= 8 && /\d/.test(part) && !GENERIC_MEDIA_TOKENS.has(part)) {
+        tokens.add(part);
+      }
+    }
+  }
+  return Array.from(tokens);
+}
+
+/**
+ * 在多 `<video>` 页面中，为单个 MSE（`blob:`）视频从本 frame 已嗅探流池中精确归属属于它自己的流，
+ * 避免将全页所有其他视频的流全部塞进当前视频的悬浮窗下拉菜单。
+ *
+ * 归属优先级：
+ * 1. 单视频页面或流池仅 1 条：直接返回；
+ * 2. 媒体 ID Token 精确命中（如 poster URL 与 m3u8 URL 共享同一媒体 ID）；
+ * 3. 物理元数据精确匹配（分辨率宽高 + 时长）；
+ * 4. 播放/加载活跃时间窗口内最近捕获的单条流；
+ * 5. 无法唯一归属时返回空数组（由调用方降级到卡片永久链接或弹窗入口，绝不倾倒全页全部流）。
+ *
+ * @param {{
+ *   videoCount: number,
+ *   directUrls?: string[],
+ *   otherDirectUrls?: string[],
+ *   hintUrls?: string[],
+ *   videoWidth?: number,
+ *   videoHeight?: number,
+ *   durationSec?: number | null,
+ *   activeAt?: number | null,
+ *   isPlaying?: boolean,
+ * }} videoMeta
+ * @param {Array<Record<string, any>>} downloadablePool
+ * @returns {Array<Record<string, any>>}
+ */
+export function matchMediaForVideoElement(videoMeta, downloadablePool) {
+  const pool = Array.isArray(downloadablePool)
+    ? downloadablePool.filter((i) => i && i.status === "supported" && !i.drm && i.downloadable !== false)
+    : [];
+  if (pool.length === 0) {
+    return [];
+  }
+  const directSet = new Set(Array.isArray(videoMeta?.directUrls) ? videoMeta.directUrls : []);
+  if (directSet.size > 0) {
+    return pool.filter((item) => directSet.has(item.url));
+  }
+  const otherSet = new Set(Array.isArray(videoMeta?.otherDirectUrls) ? videoMeta.otherDirectUrls : []);
+  const unowned = pool.filter((item) => !otherSet.has(item.url));
+  if (unowned.length === 0) {
+    return [];
+  }
+  if ((videoMeta?.videoCount ?? 1) <= 1) {
+    return unowned;
+  }
+
+  // 1. 媒体 ID Token 精确匹配（poster / 邻近缩略图 URL 与流 URL 共享 ID）
+  const hintTokens = new Set();
+  for (const hint of Array.isArray(videoMeta?.hintUrls) ? videoMeta.hintUrls : []) {
+    for (const tok of extractMediaIdTokens(hint)) {
+      hintTokens.add(tok);
+    }
+  }
+  if (hintTokens.size > 0) {
+    const tokenMatched = unowned.filter((item) => {
+      const urlTokens = extractMediaIdTokens(item.url);
+      return urlTokens.some((tok) => hintTokens.has(tok));
+    });
+    if (tokenMatched.length > 0) {
+      return tokenMatched;
+    }
+  }
+
+  // 2. 物理元数据匹配（分辨率 + 时长）
+  const vw = Number(videoMeta?.videoWidth || 0);
+  const vh = Number(videoMeta?.videoHeight || 0);
+  const vDur = Number.isFinite(videoMeta?.durationSec) && videoMeta.durationSec > 0
+    ? Math.round(videoMeta.durationSec)
+    : null;
+  if ((vw > 0 && vh > 0) || vDur !== null) {
+    const scored = unowned.map((item) => {
+      let score = 0;
+      if (vDur !== null && Number.isFinite(item.durationSec) && item.durationSec > 0) {
+        const diff = Math.abs(Math.round(item.durationSec) - vDur);
+        if (diff <= 1) score += 6;
+        else if (diff <= 3) score += 3;
+        else score -= 4;
+      }
+      if (vw > 0 && vh > 0) {
+        const variants = Array.isArray(item.variants) ? item.variants : [];
+        const exactMatch =
+          (item.width === vw && item.height === vh) ||
+          variants.some((v) => v && v.width === vw && v.height === vh);
+        const shortSide = Math.min(vw, vh);
+        const shortMatch =
+          !exactMatch &&
+          (Math.min(item.width || 0, item.height || 0) === shortSide ||
+            variants.some((v) => v && v.width > 0 && v.height > 0 && Math.min(v.width, v.height) === shortSide));
+        if (exactMatch) score += 5;
+        else if (shortMatch) score += 2;
+      }
+      return { item, score };
+    });
+    const bestScore = Math.max(...scored.map((s) => s.score));
+    if (bestScore >= 5) {
+      const winners = scored.filter((s) => s.score === bestScore).map((s) => s.item);
+      if (winners.length === 1) {
+        return winners;
+      }
+    }
+  }
+
+  // 3. 播放/加载活跃时间窗口匹配（仅保留时间差最近的单条流）
+  const activeAt = Number(videoMeta?.activeAt || 0);
+  if (activeAt > 0) {
+    let bestItem = null;
+    let bestDelta = 4000;
+    for (const item of unowned) {
+      const seenAt = Number(item.seenAt || 0);
+      if (seenAt <= 0) continue;
+      const delta = Math.abs(seenAt - activeAt);
+      if (delta <= bestDelta) {
+        bestDelta = delta;
+        bestItem = item;
+      }
+    }
+    if (bestItem) {
+      return [bestItem];
+    }
+  }
+
+  return [];
+}
+
 /**
  * 为页面 `<video>` 元素匹配可供悬浮按钮展示与一键交接的媒体候选。
  *

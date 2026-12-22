@@ -83,6 +83,60 @@ WATCH_PAGE_HTML = """<!doctype html>
 </html>
 """
 
+FEED_PAGE_HTML = """<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Solen E2E Multi-Video Feed</title>
+    <style>
+      body { margin: 16px; background: #111; color: #eee; font-family: sans-serif; }
+      .card { position: relative; width: 420px; height: 240px; margin-bottom: 18px; }
+      .card video { width: 420px; height: 240px; display: block; background: #222; }
+      .mask { position: absolute; inset: 0; z-index: 9999; background: rgba(0,0,0,0.01); cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <article class="card" id="card-1">
+      <video id="vid-1" preload="none" poster="/thumb/111111111111/poster.jpg"></video>
+      <div class="mask" id="mask-1"></div>
+    </article>
+    <article class="card" id="card-2">
+      <video id="vid-2" preload="none" poster="/thumb/222222222222/poster.jpg"></video>
+      <div class="mask" id="mask-2"></div>
+    </article>
+    <article class="card" id="card-link-only">
+      <a href="/user/status/9009"><time>5m</time></a>
+      <video id="vid-link-only" preload="none"></video>
+    </article>
+    <div id="spa-slot"></div>
+    <script>
+      window.loadFeedMedia = async () => {
+        await Promise.all([
+          fetch("/media/111111111111/master.m3u8"),
+          fetch("/media/222222222222/master.m3u8"),
+          fetch("/media/tiny-init.mp4"),
+          fetch("/media/tiny-range.mp4"),
+        ]);
+        return true;
+      };
+      window.appendSpaVideo = async () => {
+        const wrap = document.createElement("article");
+        wrap.className = "card";
+        wrap.id = "card-3";
+        const v = document.createElement("video");
+        v.id = "vid-3";
+        v.preload = "none";
+        v.poster = "/thumb/333333333333/poster.jpg";
+        wrap.appendChild(v);
+        document.getElementById("spa-slot").appendChild(wrap);
+        await fetch("/media/333333333333/master.m3u8");
+        return true;
+      };
+    </script>
+  </body>
+</html>
+"""
+
 
 class _RequestCounter:
     def __init__(self) -> None:
@@ -130,6 +184,43 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl")
             self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/feed.html":
+            body = FEED_PAGE_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path in {
+            "/media/111111111111/master.m3u8",
+            "/media/222222222222/master.m3u8",
+            "/media/333333333333/master.m3u8",
+        }:
+            body = HLS_CHILD_PLAYLIST.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/media/tiny-init.mp4":
+            body = b"\x00" * 749
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/media/tiny-range.mp4":
+            body = b"\x00" * 825
+            self.send_response(206)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Range", "bytes 0-824/825")
             self.end_headers()
             self.wfile.write(body)
             return
@@ -1382,3 +1473,117 @@ def test_context_menu_stream_manifest_and_site_cookie_channel(
         assert manifest_att.get("format") == "hls"
         assert "/streams/1080p.m3u8" in str(manifest_att.get("content", ""))
         popup.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "firefox"])
+def test_overlay_transparent_mask_multi_video_spa_and_host_toggle(
+    engine: str,
+    built_extensions: Path,
+    media_servers: LocalMediaServers,
+    tmp_path: Path,
+) -> None:
+    """实测带透明遮罩层的多视频信息流精准归属、微小 MP4 碎片过滤、SPA 动态插入与宿主断连切换。"""
+    with launch_extension_harness(
+        engine,
+        built_extensions,
+        tmp_path,
+        install_manifest=False,
+        initial_config={"mode": "ready", "hostVersion": "0.8.0"},
+    ) as harness:
+        page = harness.context.new_page()
+        page.set_viewport_size({"width": 1024, "height": 1100})
+        page.goto(f"{media_servers.origin_base}/feed.html")
+        page.wait_for_selector("#vid-1")
+
+        # 1. 即使桌面端尚未连接（未安装 manifest），多视频流与透明遮罩层上仍须稳定显示悬浮按钮
+        before_m1 = media_servers.counter.get("/media/111111111111/master.m3u8")
+        before_m2 = media_servers.counter.get("/media/222222222222/master.m3u8")
+        assert page.evaluate("() => window.loadFeedMedia()") is True
+        media_servers.wait_path_hits("/media/111111111111/master.m3u8", before_m1 + 2, timeout_sec=6.0)
+        media_servers.wait_path_hits("/media/222222222222/master.m3u8", before_m2 + 2, timeout_sec=6.0)
+        page.wait_for_selector("solen-video-overlay-root", state="attached", timeout=6000)
+
+        def _find_bar_x_span(video_id: str) -> tuple[dict[str, float], float]:
+            rect: dict[str, float] = page.evaluate(
+                """(vid) => {
+                    const r = document.getElementById(vid).getBoundingClientRect();
+                    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+                }""",
+                video_id,
+            )
+            bar_y = rect["top"] + 24
+            for _ in range(40):
+                span = page.evaluate(
+                    """({ left, right, y }) => {
+                        let first = -1;
+                        let last = -1;
+                        for (let x = Math.max(0, Math.floor(left)); x <= Math.ceil(right); x += 4) {
+                            const hit = document.elementFromPoint(x, y);
+                            if (hit && hit.tagName === "SOLEN-VIDEO-OVERLAY-ROOT") {
+                                if (first < 0) first = x;
+                                last = x;
+                            }
+                        }
+                        return first >= 0 ? { first, last } : null;
+                    }""",
+                    {"left": rect["left"], "right": rect["right"], "y": bar_y},
+                )
+                if span is not None and (span["last"] - span["first"]) >= 80:
+                    return span, bar_y
+                time.sleep(0.05)
+            raise AssertionError(f"视频 {video_id} 上未找到可见悬浮按钮")
+
+        # 未移动鼠标且存在 z-index:9999 透明遮罩层时，两个视频及卡片永久链接视频均直接命中悬浮条
+        span1, y1 = _find_bar_x_span("vid-1")
+        span2, y2 = _find_bar_x_span("vid-2")
+        span_link, y_link = _find_bar_x_span("vid-link-only")
+
+        # 2. 恢复桌面端连接后，逐个点击验证精准单视频归属（绝不混入其他视频）
+        harness.install_native_manifest()
+        warmup = harness.open_popup()
+        warmup.wait_for_selector("#status-card[data-onboarding-state='ready']", timeout_ms=6000)
+        page.bring_to_front()
+        # 同时核验媒体列表已滤除 749 B / 825 B 微小 MP4 碎片，而合法 .m3u8 清单全部保留
+        popup_snap: dict[str, Any] = warmup.evaluate(
+            """async (feedUrl) => {
+                const api = typeof browser !== "undefined" ? browser : chrome;
+                const tabs = await api.tabs.query({});
+                const target = tabs.find((t) => t.url === feedUrl);
+                if (typeof browser === "undefined" && target) {
+                    await api.tabs.update(target.id, { active: true });
+                }
+                const st = await api.runtime.sendMessage({ type: "popup_state" });
+                return { tabUrl: st?.tab?.url || "", media: (st?.media || []).map((m) => m.url) };
+            }""",
+            f"{media_servers.origin_base}/feed.html",
+        )
+        warmup.close()
+        media_urls: list[str] = list(popup_snap.get("media", []))
+        assert any(u.endswith("/media/111111111111/master.m3u8") for u in media_urls), popup_snap
+        assert any(u.endswith("/media/222222222222/master.m3u8") for u in media_urls), popup_snap
+        assert not any("tiny-init.mp4" in u or "tiny-range.mp4" in u for u in media_urls), popup_snap
+
+        page.bring_to_front()
+        harness.clear_host_log()
+        page.mouse.click(span1["first"] + 28, y1)
+        req1 = harness.wait_for_host_request(lambda m: m.get("type") == "download")
+        assert str(req1["url"]).endswith("/media/111111111111/master.m3u8")
+
+        harness.clear_host_log()
+        page.mouse.click(span2["first"] + 28, y2)
+        req2 = harness.wait_for_host_request(lambda m: m.get("type") == "download")
+        assert str(req2["url"]).endswith("/media/222222222222/master.m3u8")
+
+        harness.clear_host_log()
+        page.mouse.click(span_link["first"] + 28, y_link)
+        req_link = harness.wait_for_host_request(lambda m: m.get("type") == "download")
+        assert str(req_link["url"]).endswith("/user/status/9009")
+
+        # 3. SPA 动态插入第 3 个 <video> 后自动挂载并精准发送第 3 个视频的流
+        assert page.evaluate("() => window.appendSpaVideo()") is True
+        span3, y3 = _find_bar_x_span("vid-3")
+        harness.clear_host_log()
+        page.mouse.click(span3["first"] + 28, y3)
+        req3 = harness.wait_for_host_request(lambda m: m.get("type") == "download")
+        assert str(req3["url"]).endswith("/media/333333333333/master.m3u8")
+        page.close()

@@ -21,7 +21,8 @@ uv run --no-sync python scripts/browser_ext.py verify --solen-core ../solen
 ```
 
 构建产物位于 `dist/`：
-- `chromium/` 与 `solen-extension-chromium.zip`
+- `chromium/` 与 `solen-extension-chromium.zip`（含固定 `"key"`，固定扩展 ID `pmollacndcnpihhfnhlmakahlehhinhg`，供开发者模式手动解压加载）
+- `chromium-store/` 与 `solen-extension-chromium-store.zip`（移除 `"key"`，仅供上传 Chrome Web Store / Edge Add-ons 商店审核，切勿用于手动加载）
 - `firefox/` 与 `solen-extension-firefox.zip`
 
 构建带版本号的确定性 GitHub Release 产物与 `SHA256SUMS`：
