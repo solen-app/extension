@@ -705,6 +705,21 @@
     return candidates[0].url;
   }
 
+  function isSubstantialVideoElement(video) {
+    if (!video || !video.isConnected) return false;
+    const style = window.getComputedStyle(video);
+    if (
+      !style ||
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      parseFloat(style.opacity || "1") <= 0.05
+    ) {
+      return false;
+    }
+    const rect = video.getBoundingClientRect();
+    return rect.width >= VIDEO_MIN_WIDTH && rect.height >= VIDEO_MIN_HEIGHT;
+  }
+
   function resolveCandidatesForVideo(video, allVideos = null) {
     const directUrls = extractMediaElementUrls(video);
     const directSet = new Set(directUrls);
@@ -732,10 +747,10 @@
 
     const peerVideos = Array.isArray(allVideos) ? allVideos : Array.from(document.querySelectorAll("video"));
     const otherDirectUrls = new Set();
-    let visibleVideoCount = 0;
+    let substantialVideoCount = 0;
     for (const peer of peerVideos) {
-      if (computeVideoOverlayPosition(peer) !== null) {
-        visibleVideoCount += 1;
+      if (isSubstantialVideoElement(peer)) {
+        substantialVideoCount += 1;
       }
       if (peer === video) continue;
       for (const peerUrl of extractMediaElementUrls(peer)) {
@@ -753,7 +768,7 @@
       downloadable = supportedPool.filter((item) => directSet.has(item.url));
     } else {
       const unowned = supportedPool.filter((item) => !otherDirectUrls.has(item.url));
-      if (visibleVideoCount <= 1) {
+      if (substantialVideoCount <= 1) {
         downloadable = unowned.slice();
       } else {
         // 多视频信息流精准归属：1) 媒体 ID Token -> 2) 分辨率+时长 -> 3) 播放/加载时间窗口
