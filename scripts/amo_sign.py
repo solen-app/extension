@@ -250,7 +250,7 @@ def build_unlisted_firefox_zip(
             if item.is_dir():
                 continue
             rel = item.relative_to(src)
-            if rel.name in ("manifest.chromium.json", "manifest.firefox.json"):
+            if rel.name in browser_ext.MANIFEST_SOURCE_FILES:
                 continue
             entries[rel.as_posix()] = item.read_bytes()
 

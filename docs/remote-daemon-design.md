@@ -50,12 +50,13 @@
 ## 三、配对与鉴权方案
 
 ### 3.1 配对流程（一次性配对码，复用 `v0.10.0` 扫码机制）
-1. 用户在 `solen-daemon` Web 控制台或 CLI 生成一次性配对凭证（有效期 3 分钟、单次消费）：包含 `origin`（如 `https://nas.home.arpa:8443` 或 `http://192.168.1.10:19420`）、`pairCode`（高熵随机码）与服务端指纹 `serverFingerprint`（TLS 证书 SPKI SHA-256 或实例公钥指纹）。
+1. 用户在 `solen-daemon` Web 控制台或 CLI 生成一次性配对凭证（有效期 3 分钟、单次消费）：包含 `origin`（如 `https://nas.home.arpa:8443` 或字面量内网地址 `http://192.168.1.10:19420`）、`pairCode`（高熵随机码）与**应用层实例身份公钥指纹 `serverKeyFingerprint`**（`solen-daemon` 持有的 Ed25519 公钥 SHA-256；注意 WebExtension `fetch()` API 无法读取对端 TLS 证书 SPKI，因此实例身份验真须在应用层由服务端对挑战随机数签名，扩展通过 Web Crypto 校验公钥与指纹）。
 2. 用户在扩展弹窗「连接远端 Solen」页粘贴配对串（或由 Web 控制台扫码/复制）。
-3. 扩展后台脚本向 `POST <origin>/api/v1/pair/exchange` 提交 `{ pairCode, deviceName, browser, extensionVersion }`：
+3. 扩展后台脚本生成 128-bit 一次性挑战 `clientNonce`，向 `POST <origin>/api/v1/pair/exchange` 提交 `{ pairCode, clientNonce, deviceName, browser, extensionVersion }`：
    - 服务端校验 `pairCode` 未过期且未被使用，立即作废 `pairCode`；
-   - 签发 256-bit CSPRNG 设备令牌 `deviceToken` 与 `deviceId`，记录在 `solen-daemon` 的已配对设备表（仅存哈希值，支持单设备一键撤销），并限定该设备的可写根目录与权限集（例如仅允许 `download.create` 与 `status.read`，不允许修改守护进程系统配置）。
-4. 扩展将 `{ instanceId, name, origin, deviceId, deviceToken, tlsVerified, createdAt }` 存入普通配置 `storage.local`（绝不写入 `storage.sync`，防止同步到外部云端账号）。
+   - 服务端返回 `serverPublicKey`、`signature = Sign(serverPrivateKey, pairCode || clientNonce || origin)` 与 256-bit CSPRNG 设备令牌 `deviceToken`、`deviceId`（服务端仅存令牌哈希，支持单设备一键撤销，并限定可写根目录与最小权限集，仅允许 `download.create` 与 `status.read`，不可修改守护进程系统配置）；
+   - 扩展核对 `SHA-256(serverPublicKey) === serverKeyFingerprint` 且签名验证通过后才接受并保存配对结果。
+4. 扩展将 `{ instanceId, name, origin, deviceId, deviceToken, serverPublicKey, isTls, createdAt }` 存入普通配置 `storage.local`（绝不写入 `storage.sync`，防止同步到外部云端账号）。
 
 ### 3.2 撤销与防重放
 - 服务端撤销设备后，所有携带该 `deviceToken` 的请求立即返回 `HTTP 401` + `{ ok: false, code: "device-revoked" }`；
@@ -74,19 +75,18 @@
 
 ### 4.2 Private Network Access (PNA) 与 CORS 预检
 - Chromium（Chrome / Edge）已逐步对公网/扩展源访问私有网络地址（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`、`localhost`）强制实施 PNA 预检。
-- **`solen-daemon` 服务端必须配合的响应头**：
-  - 处理 `OPTIONS` 预检请求时，严格校验 `Origin` 仅允许已登记的官方扩展源（`chrome-extension://...`、`moz-extension://...`、`safari-web-extension://...`），**绝不返回 `Access-Control-Allow-Origin: *`**；
-  - 在校验通过时返回 `Access-Control-Allow-Private-Network: true`、`Access-Control-Allow-Headers: Authorization, Content-Type, X-Solen-Client, X-Solen-Protocol`、`Vary: Origin`。
-- **防 DNS Rebinding**：`solen-daemon` 必须严格校验请求 `Host` 头匹配配对时允许的主机名白名单或本机接口 IP，拒绝未知 `Host`。
+- **`solen-daemon` 服务端必须按浏览器源特征分层校验 `Origin`（绝不放行普通网页 `http://`/`https://` 源，亦绝不返回 `Access-Control-Allow-Origin: *`）**：
+  - **Chromium（Chrome / Edge）**：扩展 ID 固定且已知，预检与正式请求均严格白名单匹配官方固定源 `chrome-extension://<官方固定 ID>`；
+  - **Firefox / Safari**：Firefox 每个浏览器配置生成随机 `moz-extension://<UUID>`，Safari 在重装或重启后会轮换 `safari-web-extension://<UUID>`，且 `OPTIONS` 预检请求本身不携带 `Authorization` 头，因此无法用静态扩展 ID 白名单预匹配。服务端策略为：仅对 `Origin` 匹配 `^(?:moz-extension|safari-web-extension)://[0-9a-fA-F-]+$` 且 `Access-Control-Request-Headers` 包含 `authorization` 的 `OPTIONS` 预检原样回显该 `Origin` 并返回 `Access-Control-Allow-Private-Network: true`、`Access-Control-Allow-Credentials: false`、`Vary: Origin`；所有非 `OPTIONS` 正式请求均强制执行 `Authorization: Bearer <device_token>` 校验（配对接口 `/api/v1/pair/exchange` 仅在用户主动开启 3 分钟配对窗口且携带高熵 `pairCode` 时开放）。
+- **防 DNS Rebinding**：`solen-daemon` 必须严格校验请求 `Host` 头匹配已配置的主机名白名单或本机监听接口字面 IP，拒绝未知 `Host`。
 
 ### 4.3 局域网 TLS 证书与明文 HTTP 降级策略
 局域网 NAS 用户常面临两类部署环境：
-1. **标准受信任 HTTPS（推荐）**：经内网 ACME DNS-01 证书、Tailscale HTTPS（`*.ts.net`）或反代域名访问。浏览器原生信任证书，全能力开放（支持直链、批量、媒体流及经用户显式授权的普通窗口站点 Cookie 透传）。
-2. **局域网明文 HTTP（如 `http://192.168.1.10:19420`）或自签证书**：
+1. **标准受信任 HTTPS（强烈推荐）**：经内网 ACME DNS-01 证书、Tailscale HTTPS（`*.ts.net`）或反代域名访问。浏览器原生信任证书，全程传输加密，全能力开放（支持直链、批量、媒体流及经用户显式授权的普通窗口站点 Cookie 透传）。
+2. **局域网明文 HTTP（仅作受限兼容选项）**：
    - WebExtension `fetch()` API 无法绕过浏览器对不可信自签 TLS 证书的拦截（用户需先在系统钥匙串信任私有 CA，或在独立标签页确认例外）；
-   - 若用户明确在纯内网选择明文 `http://`（仅允许 RFC 1918 / ULA / `localhost` 地址，严禁公网 IP 走明文 HTTP）：
-     - 界面在配对页显著提示「局域网明文连接」安全状态；
-     - **硬性降级安全边界**：明文 HTTP 远端链路下，扩展**强制禁用 `site_cookies` 能力**，并在 `download` / `download_batch` 中**剥离所有 `Cookie`、`Authorization` 与敏感鉴权请求头**，仅允许投递公开 URL 与非敏感 `Referer`/`User-Agent`，避免局域网嗅探导致网站登录态泄漏。
+   - 由于浏览器扩展无法主动解析 DNS，明文 `http://` **严格仅允许字面量地址**（RFC 1918 私网 IPv4、RFC 4193 IPv6 ULA、`127.0.0.1`、`[::1]` 或 `localhost`），**禁止明文域名**（含 `*.local`），防止域名被解析至公网或遭遇 DNS Rebinding；
+   - **如实告知并硬化安全边界**：明文 HTTP 下，除下载目标 URL（含查询参数中可能携带的临时签名令牌）外，`pairCode` 与 `Authorization: Bearer <device_token>` 在局域网链路中亦以明文传输，存在同网段被动窃听与会话劫持风险；因此配对页必须明确提示该风险并优先推荐 HTTPS，同时扩展端在明文 HTTP 模式下**强制禁用 `site_cookies` 能力**并**剥离所有目标站点的 `Cookie`、`Authorization` 与敏感鉴权请求头**，绝不向明文远端转发网站登录态。
 
 ---
 

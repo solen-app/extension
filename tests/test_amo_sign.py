@@ -353,6 +353,10 @@ def test_unlisted_zip_injects_update_url_without_polluting_listed_manifest(tmp_p
     assert meta["firefox_id"] == "browser-extension@solenapp.org"
 
     with zipfile.ZipFile(unlisted_a) as zf:
+        names = set(zf.namelist())
+        assert "manifest.chromium.json" not in names
+        assert "manifest.firefox.json" not in names
+        assert "manifest.safari.json" not in names
         unlisted_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
     assert (
         unlisted_manifest["browser_specific_settings"]["gecko"]["update_url"]

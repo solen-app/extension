@@ -35,7 +35,7 @@ export function detectBrowserKind(uaOverride) {
     return "safari";
   }
   if (
-    !uaOverride &&
+    typeof uaOverride !== "string" &&
     typeof api?.runtime?.sendNativeMessage === "function" &&
     typeof api?.runtime?.connectNative !== "function"
   ) {
@@ -105,6 +105,9 @@ export class NativeBridgeClient {
     if (!runtime || typeof runtime.sendNativeMessage !== "function") {
       throw new Error("Native Messaging API unavailable");
     }
+    const targetAppId = this.browser === "safari" ? SAFARI_NATIVE_APP_ID : NATIVE_HOST_NAME;
+    const isBrowserPromiseRuntime =
+      typeof globalThis.browser !== "undefined" && runtime === globalThis.browser.runtime;
     let timer;
     try {
       const reply = await new Promise((resolve, reject) => {
@@ -118,30 +121,35 @@ export class NativeBridgeClient {
           () => finish(reject, new Error("Native Messaging request timed out")),
           timeoutMs,
         );
-        const invokeCallbackStyle = () => {
-          runtime.sendNativeMessage(SAFARI_NATIVE_APP_ID, message, (res) => {
+        try {
+          if (isBrowserPromiseRuntime) {
+            // 标准 browser.* Promise API：严格单次 2 参调用，绝不二次重发
+            const maybePromise = runtime.sendNativeMessage(targetAppId, message);
+            if (maybePromise && typeof maybePromise.then === "function") {
+              maybePromise.then(
+                (res) => finish(resolve, res),
+                (err) => finish(reject, err instanceof Error ? err : new Error(String(err))),
+              );
+            } else if (maybePromise && typeof maybePromise === "object") {
+              finish(resolve, maybePromise);
+            } else {
+              finish(reject, new Error("Unexpected Native Messaging reply"));
+            }
+            return;
+          }
+          // 回调式 chrome.* 或自定义注入 runtime：单次 3 参调用，同时兼容回调与 Promise 返回值
+          const maybePromise = runtime.sendNativeMessage(targetAppId, message, (res) => {
             if (runtime.lastError) {
               finish(reject, new Error(runtime.lastError.message || "Native host error"));
             } else {
               finish(resolve, res);
             }
           });
-        };
-        try {
-          if (typeof globalThis.browser !== "undefined" || this.browser === "safari") {
-            const maybePromise = runtime.sendNativeMessage(SAFARI_NATIVE_APP_ID, message);
-            if (maybePromise && typeof maybePromise.then === "function") {
-              maybePromise.then(
-                (res) => finish(resolve, res),
-                (err) => finish(reject, err instanceof Error ? err : new Error(String(err))),
-              );
-            } else if (maybePromise !== undefined) {
-              finish(resolve, maybePromise);
-            } else {
-              invokeCallbackStyle();
-            }
-          } else {
-            invokeCallbackStyle();
+          if (maybePromise && typeof maybePromise.then === "function") {
+            maybePromise.then(
+              (res) => finish(resolve, res),
+              (err) => finish(reject, err instanceof Error ? err : new Error(String(err))),
+            );
           }
         } catch (err) {
           finish(reject, err instanceof Error ? err : new Error(String(err)));
