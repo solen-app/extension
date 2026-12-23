@@ -445,6 +445,7 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
         f"solen-extension-chromium-store-{ver}.zip",
         f"solen-extension-firefox-{ver}.xpi",
         f"solen-extension-firefox-{ver}.zip",
+        f"solen-extension-safari-{ver}.zip",
         "updates.json",
     ]
     assert sums_entries[f"solen-extension-firefox-{ver}.xpi"] == res.xpi_sha256

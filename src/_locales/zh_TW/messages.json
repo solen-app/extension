@@ -33,6 +33,10 @@
       "state": { "content": "$1" }
     }
   },
+  "statusConnectedSafariDetail": {
+    "message": "右鍵選單與網頁媒體投遞已就緒（Safari 不支援自動接管下載）",
+    "description": "Connected status detail on Safari where downloads API is unavailable"
+  },
   "statusNotRunningDetail": {
     "message": "下載將由瀏覽器自行處理，開啟 Solen 後會自動恢復接管。",
     "description": "Hint when Solen app is closed"
@@ -113,6 +117,10 @@
   "shortcutHintOther": {
     "message": "按住 Alt 點擊下載可暫時交給瀏覽器",
     "description": "Bypass modifier hint on Windows/Linux"
+  },
+  "shortcutHintSafari": {
+    "message": "在連結或影片上右鍵選擇「使用 Solen 下載」，或透過影片懸浮條直接投遞",
+    "description": "Usage hint in Safari popup where browser downloads takeover API is unavailable"
   },
   "selectAllDownloadable": {
     "message": "全選可下載",

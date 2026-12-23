@@ -87,6 +87,8 @@ let appRunning = false;
 let hostCompatible = false;
 let hostCapabilities = negotiateHostCapabilities(null);
 let cachedPlatformOs = "";
+const autoTakeoverSupported = Boolean(api?.downloads);
+let webRequestSupported = false;
 
 async function detectPlatformOs() {
   if (cachedPlatformOs) {
@@ -565,7 +567,7 @@ async function readAuthorizedNormalSiteCookies(
       cookieHeader: "",
     };
   }
-  const normalStoreIds = selectNormalCookieStoreIds(stores, tabs);
+  const normalStoreIds = selectNormalCookieStoreIds(stores, tabs, { browser: bridge.browser });
   if (normalStoreIds.length === 0) {
     return {
       ok: true,
@@ -577,6 +579,7 @@ async function readAuthorizedNormalSiteCookies(
       cookieHeader: "",
     };
   }
+  const normalStoreIdSet = new Set(normalStoreIds);
   const rawCollected = [];
   for (const storeId of normalStoreIds) {
     try {
@@ -593,7 +596,10 @@ async function readAuthorizedNormalSiteCookies(
       // 单个 Store 查询异常不回退其他未校验 Store
     }
   }
-  const filtered = filterMinimalCookiesForUrl(rawCollected, targetUrl, { sourceUrl });
+  const filtered = filterMinimalCookiesForUrl(rawCollected, targetUrl, {
+    sourceUrl,
+    allowedStorePredicate: (sid) => normalStoreIdSet.has(sid),
+  });
   return {
     ok: true,
     status: "granted",
@@ -749,8 +755,14 @@ async function syncHostAndRules() {
     hostCompatible = compatible;
     appRunning = Boolean(reply.appRunning && hostCompatible);
     hostCapabilities = appRunning ? negotiateHostCapabilities(reply) : negotiateHostCapabilities(null);
-    if (appRunning && hostCapabilities.siteCookies && Array.isArray(reply.cookieRequests)) {
-      void processHostCookieRequests(reply.cookieRequests);
+    if (appRunning && hostCapabilities.siteCookies) {
+      const incomingQueries = [
+        ...(Array.isArray(reply.cookieRequests) ? reply.cookieRequests : []),
+        ...(Array.isArray(reply._inlineCookieQueries) ? reply._inlineCookieQueries : []),
+      ];
+      if (incomingQueries.length > 0) {
+        void processHostCookieRequests(incomingQueries);
+      }
     }
     return {
       reachable: true,
@@ -780,19 +792,36 @@ async function syncHostAndRules() {
 }
 
 function setupContextMenu() {
-  try {
-    api.contextMenus.removeAll(() => {
+  if (!api?.contextMenus?.create || !api?.contextMenus?.removeAll) {
+    return;
+  }
+  const createMenus = () => {
+    try {
       api.contextMenus.create({
         id: CONTEXT_MENU_DOWNLOAD_ID,
-        title: api.i18n.getMessage("contextDownloadLink") || "Download with Solen",
+        title: api.i18n?.getMessage?.("contextDownloadLink") || "Download with Solen",
         contexts: ["link", "video", "audio"],
       });
       api.contextMenus.create({
         id: CONTEXT_MENU_DOWNLOAD_ALL_ID,
-        title: api.i18n.getMessage("contextDownloadAllLinks") || "Download all links with Solen",
+        title: api.i18n?.getMessage?.("contextDownloadAllLinks") || "Download all links with Solen",
         contexts: ["page", "selection", "link"],
       });
-    });
+    } catch {
+      // 忽略重复创建或浏览器不支持的上下文错误
+    }
+  };
+  try {
+    if (typeof globalThis.browser !== "undefined") {
+      const res = api.contextMenus.removeAll();
+      if (res && typeof res.then === "function") {
+        void res.then(createMenus, createMenus);
+      } else {
+        createMenus();
+      }
+    } else {
+      api.contextMenus.removeAll(createMenus);
+    }
   } catch {
     // 忽略重复创建或浏览器不支持的上下文错误
   }
@@ -1719,42 +1748,50 @@ async function inspectManifestForTab(tabId, url, format, incognito, cookieStoreI
 
 // ---------- 事件监听注册 ----------
 
-api.runtime.onInstalled.addListener(() => {
-  setupContextMenu();
-  void ensureOverlayPrefsLoaded();
-  void ensureCookieAuthLoaded();
-  void syncHostAndRules();
-});
-
-api.runtime.onStartup.addListener(() => {
-  setupContextMenu();
-  void ensureOverlayPrefsLoaded();
-  void ensureCookieAuthLoaded();
-  void syncHostAndRules();
-});
-
-if (api.alarms) {
-  api.alarms.create("solen-keepalive", { periodInMinutes: 5 });
-  api.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === "solen-keepalive") {
-      void syncHostAndRules();
-    }
+if (api?.runtime?.onInstalled) {
+  api.runtime.onInstalled.addListener(() => {
+    setupContextMenu();
+    void ensureOverlayPrefsLoaded();
+    void ensureCookieAuthLoaded();
+    void syncHostAndRules();
   });
 }
 
-if (api.downloads?.onDeterminingFilename) {
+if (api?.runtime?.onStartup) {
+  api.runtime.onStartup.addListener(() => {
+    setupContextMenu();
+    void ensureOverlayPrefsLoaded();
+    void ensureCookieAuthLoaded();
+    void syncHostAndRules();
+  });
+}
+
+if (api?.alarms?.create && api?.alarms?.onAlarm) {
+  try {
+    api.alarms.create("solen-keepalive", { periodInMinutes: 5 });
+    api.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name === "solen-keepalive") {
+        void syncHostAndRules();
+      }
+    });
+  } catch {
+    // 部分浏览器在特定生命周期下禁用 alarms 时静默降级
+  }
+}
+
+if (api?.downloads?.onDeterminingFilename) {
   api.downloads.onDeterminingFilename.addListener((item, suggest) => {
     void evaluateAndTakeoverDownload(item).finally(() => suggest());
     return true;
   });
-} else {
-  if (api.downloads?.onCreated) {
+} else if (api?.downloads) {
+  if (api.downloads.onCreated) {
     api.downloads.onCreated.addListener((item) => {
       if (item.state !== "in_progress" || item.paused) return;
       matchDownload(item);
     });
   }
-  if (api.downloads?.onChanged) {
+  if (api.downloads.onChanged) {
     api.downloads.onChanged.addListener((delta) => {
       const pending = pendingDownloads.get(delta.id);
       if (!pending) return;
@@ -1767,141 +1804,148 @@ if (api.downloads?.onDeterminingFilename) {
   }
 }
 
-if (api.contextMenus?.onClicked) {
+if (api?.contextMenus?.onClicked) {
   api.contextMenus.onClicked.addListener((info, tab) => {
     void handleContextDownload(info, tab);
   });
 }
 
-if (api.webRequest) {
-  api.webRequest.onBeforeRequest.addListener(
-    (details) => {
-      const now = Date.now();
-      requests.observe(details, now, () => downloadSource(details, now));
-      // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
-      for (const { item, requestId } of pendingDownloads.values()) {
-        if (requestId === undefined && item.url === details.url) matchDownload(item);
-      }
-    },
-    { urls: ["http://*/*", "https://*/*"] },
-  );
-
-  if (api.webRequest.onBeforeSendHeaders) {
-    api.webRequest.onBeforeSendHeaders.addListener(
+if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
+  try {
+    api.webRequest.onBeforeRequest.addListener(
       (details) => {
-        if (details.tabId < 0 || details.method !== "GET" || !details.requestId) return;
-        let parsed;
-        try {
-          parsed = new URL(details.url);
-        } catch {
-          return;
-        }
-        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
         const now = Date.now();
-        const prior = observedMediaHeaders.get(details.requestId);
-        const initialOrigin = prior ? prior.initialOrigin : parsed.origin;
-        const sawHttps = Boolean(prior?.sawHttps) || parsed.protocol === "https:";
-        const crossOrigin = Boolean(prior?.crossOrigin) || parsed.origin !== initialOrigin;
-        const downgraded = Boolean(prior?.downgraded) || (sawHttps && parsed.protocol === "http:");
-        const captured = extractCapturedContextHeaders(details.requestHeaders, {
-          allowCredentials: !crossOrigin && !downgraded && parsed.protocol === "https:",
-          allowReferer: !downgraded,
-        });
-        observedMediaHeaders.set(details.requestId, {
-          initialOrigin,
-          sawHttps,
-          crossOrigin,
-          downgraded,
-          url: details.url,
-          headers: captured,
-          tabId: details.tabId,
-          frameId: details.frameId >= 0 ? details.frameId : null,
-          at: now,
-        });
-        if (observedMediaHeaders.size > 512) {
-          for (const [k, v] of observedMediaHeaders) {
-            if (now - v.at > METHOD_CACHE_TTL_MS) observedMediaHeaders.delete(k);
-          }
+        requests.observe(details, now, () => downloadSource(details, now));
+        // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
+        for (const { item, requestId } of pendingDownloads.values()) {
+          if (requestId === undefined && item.url === details.url) matchDownload(item);
         }
       },
       { urls: ["http://*/*", "https://*/*"] },
-      ["requestHeaders"],
     );
-  }
 
-  api.webRequest.onHeadersReceived.addListener(
-    (details) => {
-      const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
-      let contentType = "";
-      let contentRange = "";
-      let sizeBytes = null;
-      for (const h of headers) {
-        const name = String(h.name || "").toLowerCase();
-        if (name === "content-type") contentType = String(h.value || "");
-        if (name === "content-range") contentRange = String(h.value || "");
-        if (name === "content-length") {
-          const parsed = Number(h.value);
-          if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
+    if (api.webRequest.onBeforeSendHeaders) {
+      api.webRequest.onBeforeSendHeaders.addListener(
+        (details) => {
+          if (details.tabId < 0 || details.method !== "GET" || !details.requestId) return;
+          let parsed;
+          try {
+            parsed = new URL(details.url);
+          } catch {
+            return;
+          }
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+          const now = Date.now();
+          const prior = observedMediaHeaders.get(details.requestId);
+          const initialOrigin = prior ? prior.initialOrigin : parsed.origin;
+          const sawHttps = Boolean(prior?.sawHttps) || parsed.protocol === "https:";
+          const crossOrigin = Boolean(prior?.crossOrigin) || parsed.origin !== initialOrigin;
+          const downgraded = Boolean(prior?.downgraded) || (sawHttps && parsed.protocol === "http:");
+          const captured = extractCapturedContextHeaders(details.requestHeaders, {
+            allowCredentials: !crossOrigin && !downgraded && parsed.protocol === "https:",
+            allowReferer: !downgraded,
+          });
+          observedMediaHeaders.set(details.requestId, {
+            initialOrigin,
+            sawHttps,
+            crossOrigin,
+            downgraded,
+            url: details.url,
+            headers: captured,
+            tabId: details.tabId,
+            frameId: details.frameId >= 0 ? details.frameId : null,
+            at: now,
+          });
+          if (observedMediaHeaders.size > 512) {
+            for (const [k, v] of observedMediaHeaders) {
+              if (now - v.at > METHOD_CACHE_TTL_MS) observedMediaHeaders.delete(k);
+            }
+          }
+        },
+        { urls: ["http://*/*", "https://*/*"] },
+        ["requestHeaders"],
+      );
+    }
+
+    api.webRequest.onHeadersReceived.addListener(
+      (details) => {
+        const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
+        let contentType = "";
+        let contentRange = "";
+        let sizeBytes = null;
+        for (const h of headers) {
+          const name = String(h.name || "").toLowerCase();
+          if (name === "content-type") contentType = String(h.value || "");
+          if (name === "content-range") contentRange = String(h.value || "");
+          if (name === "content-length") {
+            const parsed = Number(h.value);
+            if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
+          }
         }
-      }
-      requests.observe({ ...details, sizeBytes });
-      for (const { item, requestId } of pendingDownloads.values()) {
-        if (requestId === details.requestId) matchDownload(item, requestId);
-      }
-      // 仅对 2xx 最终响应收录媒体并消费请求头快照，3xx 重定向继续保留链状态追踪跨源与降级
-      if (details.statusCode >= 300 && details.statusCode < 400) return;
-      const capturedEntry = details.requestId ? observedMediaHeaders.get(details.requestId) : null;
-      if (details.requestId) observedMediaHeaders.delete(details.requestId);
-      if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300) return;
-      const classified = classifyMediaResource(details.url, contentType);
-      if (!classified) return;
-      const sizeEval = evaluateObservedMediaSize({
-        format: classified.format,
-        statusCode: details.statusCode,
-        contentLength: sizeBytes,
-        contentRange,
-      });
-      if (sizeEval.ignore) return;
-      const frameUrl = details.documentUrl || details.initiator || details.originUrl || "";
-      if (capturedEntry?.downgraded || hasAnyHttpsDowngrade(details.url, frameUrl)) {
-        if (capturedEntry) capturedEntry.headers = [];
-      }
-      const bucket = getTabMediaBucket(details.tabId);
-      void (async () => {
-        const ctx = await resolveTabContext(details.tabId);
-        if (tabMedia.get(details.tabId) !== bucket || !ctx.pageUrl) return;
-        const matchedHeaders =
-          capturedEntry && capturedEntry.url === details.url && !capturedEntry.downgraded
-            ? capturedEntry.headers
-            : null;
-        recordMediaItem(details.tabId, {
-          frameId: details.frameId >= 0 ? details.frameId : null,
-          nonGet: details.method !== "GET",
-          url: details.url,
+        requests.observe({ ...details, sizeBytes });
+        for (const { item, requestId } of pendingDownloads.values()) {
+          if (requestId === details.requestId) matchDownload(item, requestId);
+        }
+        // 仅对 2xx 最终响应收录媒体并消费请求头快照，3xx 重定向继续保留链状态追踪跨源与降级
+        if (details.statusCode >= 300 && details.statusCode < 400) return;
+        const capturedEntry = details.requestId ? observedMediaHeaders.get(details.requestId) : null;
+        if (details.requestId) observedMediaHeaders.delete(details.requestId);
+        if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300) return;
+        const classified = classifyMediaResource(details.url, contentType);
+        if (!classified) return;
+        const sizeEval = evaluateObservedMediaSize({
           format: classified.format,
-          downloadable: classified.downloadable,
-          sizeBytes: sizeEval.sizeBytes,
-          contentType: contentType.split(";")[0].trim() || null,
-          pageUrl: ctx.pageUrl,
-          frameUrl,
-          incognito: ctx.incognito,
-          requestHeaders: matchedHeaders,
+          statusCode: details.statusCode,
+          contentLength: sizeBytes,
+          contentRange,
         });
-        if (details.method === "GET" && (classified.format === "HLS" || classified.format === "DASH")) {
-          void inspectManifestForTab(
-            details.tabId,
-            details.url,
-            classified.format,
-            ctx.incognito,
-            ctx.cookieStoreId,
-            details.frameId >= 0 ? details.frameId : null,
-          );
+        if (sizeEval.ignore) return;
+        const frameUrl = details.documentUrl || details.initiator || details.originUrl || "";
+        if (capturedEntry?.downgraded || hasAnyHttpsDowngrade(details.url, frameUrl)) {
+          if (capturedEntry) capturedEntry.headers = [];
         }
-      })();
-    },
-    { urls: ["http://*/*", "https://*/*"] },
-    ["responseHeaders"],
-  );
+        const bucket = getTabMediaBucket(details.tabId);
+        void (async () => {
+          const ctx = await resolveTabContext(details.tabId);
+          if (tabMedia.get(details.tabId) !== bucket || !ctx.pageUrl) return;
+          const matchedHeaders =
+            capturedEntry && capturedEntry.url === details.url && !capturedEntry.downgraded
+              ? capturedEntry.headers
+              : null;
+          recordMediaItem(details.tabId, {
+            frameId: details.frameId >= 0 ? details.frameId : null,
+            nonGet: details.method !== "GET",
+            url: details.url,
+            format: classified.format,
+            downloadable: classified.downloadable,
+            sizeBytes: sizeEval.sizeBytes,
+            contentType: contentType.split(";")[0].trim() || null,
+            pageUrl: ctx.pageUrl,
+            frameUrl,
+            incognito: ctx.incognito,
+            requestHeaders: matchedHeaders,
+          });
+          if (details.method === "GET" && (classified.format === "HLS" || classified.format === "DASH")) {
+            void inspectManifestForTab(
+              details.tabId,
+              details.url,
+              classified.format,
+              ctx.incognito,
+              ctx.cookieStoreId,
+              details.frameId >= 0 ? details.frameId : null,
+            );
+          }
+        })();
+      },
+      { urls: ["http://*/*", "https://*/*"] },
+      ["responseHeaders"],
+    );
+    webRequestSupported = true;
+  } catch (err) {
+    // Safari MV3 非持久背景页不支持或限制 webRequest 时优雅降级为 DOM 媒体扫描、悬浮条与右键投递
+    webRequestSupported = false;
+    console.debug("Solen webRequest unavailable, falling back to DOM/context menu mode", err);
+  }
 }
 
 if (api.tabs) {
@@ -2426,6 +2470,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         extensionVersion: EXTENSION_VERSION,
         browser: bridge.browser,
         platformOs,
+        capabilities: {
+          autoTakeoverSupported,
+          webRequestSupported,
+        },
         host: state,
         tab: tab
           ? {

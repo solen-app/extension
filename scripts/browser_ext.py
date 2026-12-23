@@ -1,9 +1,10 @@
-"""Solen 浏览器扩展校验与确定性打包工具（Chrome / Edge 与 Firefox 共用 MV3 核心源码）。
+"""Solen 浏览器扩展校验与确定性打包工具（Chrome / Edge、Firefox 与 Safari 共用 MV3 核心源码）。
 
 用法：
-- `python scripts/browser_ext.py verify [--solen-core PATH]`：核对双端清单、固定扩展 ID 与宿主契约一致、
+- `python scripts/browser_ext.py verify [--solen-core PATH]`：核对三端清单、固定扩展 ID 与宿主契约一致、
   三语 `_locales` 键集对齐、图标与 JS 语法；
-- `python scripts/browser_ext.py build --out dist`：生成 `chromium/`、`firefox/` 目录与确定性 `.zip` 包；
+- `python scripts/browser_ext.py build --out dist [--target TARGET]`：生成 `chromium/`、`chromium-store/`、
+  `firefox/`、`safari/` 目录与确定性 `.zip` 包；
 - `python scripts/browser_ext.py release --out dist/release [--tag vX.Y.Z] [--notes-out PATH]`：
   双次构建校验字节确定性，输出带版本号的 `.zip` 发行资产与 `SHA256SUMS`，并从 `CHANGELOG.md` 提取对应版本说明。
 """
@@ -52,9 +53,27 @@ REQUIRED_PERMISSIONS = (
     "tabs",
     "webRequest",
 )
+REQUIRED_SAFARI_PERMISSIONS = (
+    "alarms",
+    "contextMenus",
+    "cookies",
+    "nativeMessaging",
+    "storage",
+    "tabs",
+)
+FORBIDDEN_SAFARI_PERMISSIONS = (
+    "downloads",
+    "webRequest",
+    "webRequestBlocking",
+)
+MANIFEST_SOURCE_FILES = (
+    "manifest.chromium.json",
+    "manifest.firefox.json",
+    "manifest.safari.json",
+)
 ZIP_FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 MANIFEST_V3 = 3
-TARGETS = ("chromium", "chromium-store", "firefox")
+TARGETS = ("chromium", "chromium-store", "firefox", "safari")
 
 
 def chromium_extension_id_from_key(pub_key_b64: str) -> str:
@@ -196,15 +215,25 @@ def _check_shared_modules(src: Path) -> None:
             raise ValueError(msg)
 
 
-def _check_permissions(name: str, manifest: dict[str, Any]) -> None:
+def _check_permissions(
+    name: str,
+    manifest: dict[str, Any],
+    *,
+    required: tuple[str, ...] = REQUIRED_PERMISSIONS,
+    forbidden: tuple[str, ...] = (),
+) -> None:
     perms: object = manifest.get("permissions")
     if not isinstance(perms, list):
         msg = f"{name} 缺少 permissions 数组"
         raise TypeError(msg)
     perm_set: set[str] = {p for p in cast("list[object]", perms) if isinstance(p, str)}
-    missing = [p for p in REQUIRED_PERMISSIONS if p not in perm_set]
+    missing = [p for p in required if p not in perm_set]
     if missing:
         msg = f"{name} 缺少必需权限：{missing}"
+        raise ValueError(msg)
+    disallowed = [p for p in forbidden if p in perm_set]
+    if disallowed:
+        msg = f"{name} 包含目标浏览器不支持的权限：{disallowed}"
         raise ValueError(msg)
 
 
@@ -221,19 +250,43 @@ def verify_extension(
 
     chromium = _load_json_dict(src / "manifest.chromium.json")
     firefox = _load_json_dict(src / "manifest.firefox.json")
+    safari = _load_json_dict(src / "manifest.safari.json")
 
-    if chromium.get("manifest_version") != MANIFEST_V3 or firefox.get("manifest_version") != MANIFEST_V3:
-        msg = "Chromium 与 Firefox 清单均须为 manifest_version 3"
+    if (
+        chromium.get("manifest_version") != MANIFEST_V3
+        or firefox.get("manifest_version") != MANIFEST_V3
+        or safari.get("manifest_version") != MANIFEST_V3
+    ):
+        msg = "Chromium、Firefox 与 Safari 清单均须为 manifest_version 3"
         raise ValueError(msg)
 
     _check_permissions("manifest.chromium.json", chromium)
     _check_permissions("manifest.firefox.json", firefox)
+    _check_permissions(
+        "manifest.safari.json",
+        safari,
+        required=REQUIRED_SAFARI_PERMISSIONS,
+        forbidden=FORBIDDEN_SAFARI_PERMISSIONS,
+    )
+    safari_bg = safari.get("background")
+    if (
+        not isinstance(safari_bg, dict)
+        or safari_bg.get("scripts") != ["background.js"]
+        or safari_bg.get("type") != "module"
+        or safari_bg.get("persistent") is not False
+    ):
+        msg = "manifest.safari.json 的 background 必须为非持久 ES module scripts: ['background.js']"
+        raise ValueError(msg)
     _check_shared_modules(src)
 
     ver_c = chromium.get("version")
     ver_f = firefox.get("version")
-    if not isinstance(ver_c, str) or ver_c != ver_f or ver_c != js_consts["EXTENSION_VERSION"]:
-        msg = f"扩展版本号不一致：chromium={ver_c!r}, firefox={ver_f!r}, js={js_consts['EXTENSION_VERSION']!r}"
+    ver_s = safari.get("version")
+    if not isinstance(ver_c, str) or ver_c != ver_f or ver_c != ver_s or ver_c != js_consts["EXTENSION_VERSION"]:
+        msg = (
+            f"扩展版本号不一致：chromium={ver_c!r}, firefox={ver_f!r}, "
+            f"safari={ver_s!r}, js={js_consts['EXTENSION_VERSION']!r}"
+        )
         raise ValueError(msg)
 
     for key in ("NATIVE_HOST_NAME", "MIN_EXTENSION_VERSION", "MAX_BATCH_ITEMS"):
@@ -266,7 +319,7 @@ def verify_extension(
         msg = f"Firefox 扩展 ID 不一致：manifest 为 {gecko_id_raw!r}，契约为 {contract['FIREFOX_EXTENSION_ID']!r}"
         raise ValueError(msg)
 
-    _check_locales(src, [chromium, firefox])
+    _check_locales(src, [chromium, firefox, safari])
     _check_icons(src)
     _check_js_syntax(src)
 
@@ -279,13 +332,31 @@ def verify_extension(
     }
 
 
-def build_extension(out_dir: Path, src: Path = EXT_SRC) -> dict[str, Path]:
-    """按目标浏览器生成 `chromium/`、`firefox/` 目录与确定性 `.zip` 包。"""
+def _resolve_build_targets(targets: tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
+    if not targets or "all" in targets:
+        return TARGETS
+    resolved: list[str] = []
+    for raw in targets:
+        if raw not in TARGETS:
+            msg = f"未知构建目标：{raw!r}（可选：{', '.join(TARGETS)}）"
+            raise ValueError(msg)
+        if raw not in resolved:
+            resolved.append(raw)
+    return tuple(resolved)
+
+
+def build_extension(
+    out_dir: Path,
+    src: Path = EXT_SRC,
+    targets: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, Path]:
+    """按目标浏览器生成确定性目录与 `.zip` 包（默认构建全部目标，可通过 `targets` 筛选如 `('safari',)`）。"""
     verify_extension(src)
+    selected_targets = _resolve_build_targets(targets)
     out_dir.mkdir(parents=True, exist_ok=True)
     artifacts: dict[str, Path] = {}
 
-    for target in TARGETS:
+    for target in selected_targets:
         target_dir = out_dir / target
         if target_dir.exists():
             shutil.rmtree(target_dir)
@@ -293,7 +364,7 @@ def build_extension(out_dir: Path, src: Path = EXT_SRC) -> dict[str, Path]:
 
         for item in sorted(src.rglob("*")):
             rel = item.relative_to(src)
-            if rel.name in ("manifest.chromium.json", "manifest.firefox.json"):
+            if rel.name in MANIFEST_SOURCE_FILES:
                 continue
             dest = target_dir / rel
             if item.is_dir():
@@ -418,6 +489,7 @@ def package_release(
         "chromium_zip": asset_paths["chromium"],
         "chromium_store_zip": asset_paths["chromium-store"],
         "firefox_zip": asset_paths["firefox"],
+        "safari_zip": asset_paths["safari"],
         "sha256sums": str(sums_path),
     }
 
@@ -433,12 +505,19 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(os.environ["SOLEN_CORE_DIR"]) if os.environ.get("SOLEN_CORE_DIR") else None,
         help="可选：Solen 主仓库路径，用于交叉核对 Rust 宿主常量",
     )
-    build_p = sub.add_parser("build", help="构建 Chrome/Edge 与 Firefox 扩展包")
+    build_p = sub.add_parser("build", help="构建 Chrome/Edge、Firefox 与 Safari 扩展包")
     build_p.add_argument(
         "--out",
         type=Path,
         default=REPO_ROOT / "dist",
         help="输出目录（默认 dist）",
+    )
+    build_p.add_argument(
+        "--target",
+        action="append",
+        choices=[*TARGETS, "all"],
+        default=None,
+        help="可选：仅构建指定目标（可重复传入，默认构建全部目标）",
     )
     release_p = sub.add_parser("release", help="生成带版本号的确定性发行资产与 SHA256SUMS")
     release_p.add_argument(
@@ -466,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps(info, ensure_ascii=False) + "\n")
         return 0
     if args.cmd == "build":
-        artifacts = build_extension(args.out)
+        artifacts = build_extension(args.out, targets=args.target)
         sys.stdout.write(json.dumps({k: str(v) for k, v in artifacts.items()}, ensure_ascii=False) + "\n")
         return 0
     if args.cmd == "release":

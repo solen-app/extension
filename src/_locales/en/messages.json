@@ -33,6 +33,10 @@
       "state": { "content": "$1" }
     }
   },
+  "statusConnectedSafariDetail": {
+    "message": "Context menus and page media handoff ready (Safari does not expose automatic download takeover)",
+    "description": "Connected status detail on Safari where downloads API is unavailable"
+  },
   "statusNotRunningDetail": {
     "message": "Downloads stay in the browser until Solen is running.",
     "description": "Hint when Solen app is closed"
@@ -113,6 +117,10 @@
   "shortcutHintOther": {
     "message": "Hold Alt while clicking a download to keep it in the browser",
     "description": "Bypass modifier hint on Windows/Linux"
+  },
+  "shortcutHintSafari": {
+    "message": "Right-click links or videos to download with Solen, or use the video overlay bar",
+    "description": "Usage hint in Safari popup where browser downloads takeover API is unavailable"
   },
   "selectAllDownloadable": {
     "message": "Select all downloadable",

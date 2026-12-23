@@ -278,9 +278,10 @@ export function isNormalDefaultCookieStore(storeId) {
  *
  * @param {Array<{ id?: string, tabIds?: number[], incognito?: boolean }>} stores
  * @param {Array<{ id?: number, incognito?: boolean }>} [tabs]
+ * @param {{ browser?: string }} [options]
  * @returns {string[]}
  */
-export function selectNormalCookieStoreIds(stores, tabs = []) {
+export function selectNormalCookieStoreIds(stores, tabs = [], options = {}) {
   if (!Array.isArray(stores) || stores.length === 0) {
     return [];
   }
@@ -292,10 +293,21 @@ export function selectNormalCookieStoreIds(stores, tabs = []) {
       }
     }
   }
+  const isSafari = String(options.browser || "").toLowerCase() === "safari";
   const out = [];
   const seen = new Set();
   for (const store of stores) {
-    if (!store || store.incognito === true || !isNormalDefaultCookieStore(store.id)) {
+    if (!store || store.incognito === true) {
+      continue;
+    }
+    const id = typeof store.id === "string" ? store.id : "";
+    const allowedNormal = isSafari
+      ? Boolean(id) &&
+        !isPrivateCookieStore(id) &&
+        !/private|incognito|ephemeral/i.test(id) &&
+        !id.startsWith("firefox-container-")
+      : isNormalDefaultCookieStore(id);
+    if (!allowedNormal) {
       continue;
     }
     if (
@@ -305,9 +317,9 @@ export function selectNormalCookieStoreIds(stores, tabs = []) {
     ) {
       continue;
     }
-    if (!seen.has(store.id)) {
-      seen.add(store.id);
-      out.push(store.id);
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
     }
   }
   return out;
