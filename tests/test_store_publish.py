@@ -21,6 +21,9 @@ class _MockStoreState:
         self.chrome_mode: str = "ok"
         self.edge_upload_polls: int = 0
         self.chrome_status_polls: int = 0
+        self.chrome_cancel_calls: int = 0
+        self.chrome_upload_calls: int = 0
+        self.chrome_pending_polls_after_cancel: int = 0
         self.requests: list[tuple[str, str, dict[str, str]]] = []
 
 
@@ -66,6 +69,21 @@ def _start_mock_server(state: _MockStoreState) -> tuple[http.server.ThreadingHTT
                 state.chrome_status_polls += 1
                 if state.chrome_mode == "in_review":
                     self._send_json(200, {"submittedItemRevisionStatus": {"state": "PENDING_REVIEW"}})
+                elif state.chrome_mode == "replace_pending":
+                    if state.chrome_cancel_calls == 0:
+                        self._send_json(200, {"submittedItemRevisionStatus": {"state": "PENDING_REVIEW"}})
+                    elif state.chrome_pending_polls_after_cancel == 0:
+                        state.chrome_pending_polls_after_cancel += 1
+                        self._send_json(200, {"submittedItemRevisionStatus": {"state": "PENDING_REVIEW"}})
+                    else:
+                        self._send_json(200, {"submittedItemRevisionStatus": {"state": "CANCELLED"}})
+                elif state.chrome_mode == "cancel_timeout":
+                    self._send_json(200, {"submittedItemRevisionStatus": {"state": "PENDING_REVIEW"}})
+                elif state.chrome_mode == "upload_race_replace":
+                    if state.chrome_cancel_calls == 0:
+                        self._send_json(200, {"publishedItemRevisionStatus": {"state": "PUBLISHED"}})
+                    else:
+                        self._send_json(200, {"submittedItemRevisionStatus": {"state": "CANCELLED"}})
                 elif state.chrome_mode == "async_upload":
                     if state.chrome_status_polls == 1:
                         self._send_json(200, {"publishedItemRevisionStatus": {"state": "PUBLISHED"}})
@@ -102,12 +120,25 @@ def _start_mock_server(state: _MockStoreState) -> tuple[http.server.ThreadingHTT
                 self._send_json(202, {}, {"Location": "https://api.example/operations/op-pub-1"})
                 return
 
+            if self.path.endswith(":cancelSubmission"):
+                assert hdrs.get("authorization") == "Bearer mock-chrome-token"
+                state.chrome_cancel_calls += 1
+                if state.chrome_mode == "cancel_fail":
+                    self._send_json(500, {"error": {"message": "Internal cancel error"}})
+                    return
+                self._send_json(200, {})
+                return
+
             if self.path.endswith(":upload"):
                 assert hdrs.get("authorization") == "Bearer mock-chrome-token"
+                state.chrome_upload_calls += 1
+                if state.chrome_mode == "upload_race_replace" and state.chrome_upload_calls == 1:
+                    self._send_json(409, {"error": {"message": "Item is currently PENDING_REVIEW"}})
+                    return
                 if state.chrome_mode == "async_upload":
-                    self._send_json(200, {"uploadState": "IN_PROGRESS", "crxVersion": "1.0.2"})
+                    self._send_json(200, {"uploadState": "IN_PROGRESS", "crxVersion": "1.0.3"})
                 else:
-                    self._send_json(200, {"uploadState": "SUCCEEDED", "crxVersion": "1.0.2"})
+                    self._send_json(200, {"uploadState": "SUCCEEDED", "crxVersion": "1.0.3"})
                 return
 
             if self.path.endswith(":publish"):
@@ -192,7 +223,7 @@ def test_chrome_publish_async_upload_and_in_review_skip(tmp_path: Path) -> None:
             poll_timeout_sec=5.0,
         )
         assert res["status"] == "submitted"
-        assert res["crx_version"] == "1.0.2"
+        assert res["crx_version"] == "1.0.3"
         assert res["state"] == "PENDING_REVIEW"
 
         state.chrome_mode = "in_review"
@@ -208,6 +239,78 @@ def test_chrome_publish_async_upload_and_in_review_skip(tmp_path: Path) -> None:
             poll_interval_sec=0.01,
         )
         assert skipped["status"] == "skipped_in_review"
+        assert state.chrome_cancel_calls == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_chrome_publish_replace_pending_cancels_and_resubmits(tmp_path: Path) -> None:
+    zip_file = tmp_path / "ext.zip"
+    zip_file.write_bytes(b"PK\x03\x04mockzip")
+
+    state = _MockStoreState()
+    state.chrome_mode = "replace_pending"
+    srv, base = _start_mock_server(state)
+    try:
+        res = store_publish.publish_chrome(
+            zip_path=zip_file,
+            publisher_id="pub-123",
+            extension_id="ext-abc",
+            client_id="cid",
+            client_secret="csec",
+            refresh_token="rtok",
+            replace_pending=True,
+            api_base=base,
+            token_url=f"{base}/oauth/token",
+            poll_interval_sec=0.01,
+            poll_timeout_sec=5.0,
+        )
+        assert res["status"] == "submitted"
+        assert res["cancelled_pending"] is True
+        assert res["crx_version"] == "1.0.3"
+        assert state.chrome_cancel_calls == 1
+        assert state.chrome_pending_polls_after_cancel == 1
+
+        # 上传阶段竞态遇到 409 PENDING_REVIEW 冲突时也能自动取消并重试上传
+        state.chrome_mode = "upload_race_replace"
+        state.chrome_cancel_calls = 0
+        state.chrome_upload_calls = 0
+        race_res = store_publish.publish_chrome(
+            zip_path=zip_file,
+            publisher_id="pub-123",
+            extension_id="ext-abc",
+            client_id="cid",
+            client_secret="csec",
+            refresh_token="rtok",
+            replace_pending=True,
+            api_base=base,
+            token_url=f"{base}/oauth/token",
+            poll_interval_sec=0.01,
+            poll_timeout_sec=5.0,
+        )
+        assert race_res["status"] == "submitted"
+        assert race_res["cancelled_pending"] is True
+        assert state.chrome_cancel_calls == 1
+        assert state.chrome_upload_calls == 2
+
+        # 取消后持续停留在 PENDING_REVIEW 时应超时报错
+        state.chrome_mode = "cancel_timeout"
+        state.chrome_cancel_calls = 0
+        with pytest.raises(store_publish.StorePublishError, match="轮询超时"):
+            store_publish.publish_chrome(
+                zip_path=zip_file,
+                publisher_id="pub-123",
+                extension_id="ext-abc",
+                client_id="cid",
+                client_secret="csec",
+                refresh_token="rtok",
+                replace_pending=True,
+                api_base=base,
+                token_url=f"{base}/oauth/token",
+                poll_interval_sec=0.01,
+                poll_timeout_sec=0.03,
+            )
     finally:
         srv.shutdown()
         srv.server_close()

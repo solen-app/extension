@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Solen 浏览器扩展",
+    "message": "Solen — 高速下载接管与网页视频下载",
     "description": "Extension name"
   },
   "extDescription": {
-    "message": "自动接管下载并识别当前页视频流与媒体，一键交由 Solen 桌面端下载。",
+    "message": "自动接管浏览器下载并识别网页非 DRM 音视频流（HLS/DASH/MP4），一键交由本机 Solen 桌面端（solenapp.org）多线程高速下载。",
     "description": "Extension description"
   },
   "contextDownloadLink": {

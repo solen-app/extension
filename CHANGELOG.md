@@ -2,6 +2,14 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.0.3] - 2026-12-23
+
+### 商店标题升级、Manifest 元数据补齐与官网入口优化
+
+- **三语名称升级与清单元数据补齐**（[#26](https://github.com/solen-app/extension/issues/26)）：在 `manifest.chromium.json` 与 `manifest.firefox.json` 中补齐 `"short_name": "Solen"` 与 `"homepage_url": "https://solenapp.org/"`；将简中、繁中、英文三语扩展名称与商店标题升级为更具功能辨识度的版本（`Solen — 高速下载接管与网页视频下载` / `Solen — 高速下載接管與網頁影片下載` / `Solen — Download Manager & Video Downloader`）。
+- **简介与商店详情补齐官网下载入口**：在三语 `extDescription` 与 `short_description` 中加入官方域名 `solenapp.org`（严格控制在 132 字符以内），并在 `store/listings.json` 三语详情首段补充官网首页与跨平台桌面端下载页直链，文末补充桌面端/扩展开源仓库与隐私政策地址。
+- **Chrome Web Store 待审替换开关**：为 `scripts/store_publish.py chrome` 新增可选参数 `--replace-pending`（对应 `release.yml` `workflow_dispatch` 布尔输入 `replace_chrome_pending`，默认 `false`），仅在显式开启时调用 Chrome Web Store API v2 `:cancelSubmission` 取消待审版本并立即上传发布新包，默认保持安全跳过不变。
+
 ## [1.0.2] - 2026-12-22
 
 ### 多视频信息流悬浮按钮、宿主诊断、本地化与媒体嗅探修复

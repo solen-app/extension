@@ -25,6 +25,11 @@ on:
         required: false
         default: true
         type: boolean
+      replace_chrome_pending:
+        description: "当 Chrome Web Store 已有待审版本（PENDING_REVIEW）时，显式取消待审提交并替换为本次版本（默认 false 安全跳过）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -271,6 +276,8 @@ jobs:
         env:
           VERSION: ${{ steps.pkg.outputs.version }}
           WORKFLOW_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPLACE_CHROME_PENDING: ${{ inputs.replace_chrome_pending }}
           CHROME_PUBLISHER_ID: ${{ secrets.CHROME_PUBLISHER_ID }}
           CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
           CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
@@ -287,8 +294,13 @@ jobs:
             git show "${WORKFLOW_SHA}:scripts/store_publish.py" > "$RUNNER_TEMP/store_publish.py"
             publish_script="$RUNNER_TEMP/store_publish.py"
           fi
+          extra_args=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REPLACE_CHROME_PENDING" = "true" ]; then
+            extra_args=(--replace-pending)
+          fi
           uv run --no-sync python "$publish_script" chrome \
-            --zip "dist/release/solen-extension-chromium-store-${VERSION}.zip"
+            --zip "dist/release/solen-extension-chromium-store-${VERSION}.zip" \
+            "${extra_args[@]}"
 
       - name: 汇总官方商店自动发布结果
         if: steps.publish_edge.outcome == 'failure' || steps.publish_chrome.outcome == 'failure'

@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Solen 瀏覽器擴充功能",
+    "message": "Solen — 高速下載接管與網頁影片下載",
     "description": "Extension name"
   },
   "extDescription": {
-    "message": "自動接管下載並辨識目前頁面影音串流與媒體，一鍵交由 Solen 桌面端下載。",
+    "message": "自動接管瀏覽器下載並辨識網頁非 DRM 影音串流（HLS/DASH/MP4），一鍵交由本機 Solen 桌面端（solenapp.org）多執行緒高速下載。",
     "description": "Extension description"
   },
   "contextDownloadLink": {
