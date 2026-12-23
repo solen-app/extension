@@ -1,27 +1,63 @@
-// Native Messaging 通信：兼容 Chrome / Edge (chrome.*) 与 Firefox (browser.*)。
+// Native Messaging 通信：兼容 Chrome / Edge (chrome.*)、Firefox (browser.*) 与 Safari Web Extension (sendNativeMessage)。
 
 import {
   EXTENSION_CAPABILITIES,
   EXTENSION_VERSION,
   NATIVE_HOST_NAME,
   NATIVE_PROTOCOL_VERSION,
+  SAFARI_NATIVE_APP_ID,
 } from "./constants.js";
 
 export const api = typeof globalThis.browser !== "undefined" ? globalThis.browser : globalThis.chrome;
 
 /**
- * 检测当前运行的浏览器类型（chrome / edge / firefox）。
- * @returns {"chrome" | "edge" | "firefox"}
+ * 检测当前运行的浏览器类型（chrome / edge / firefox / safari）。
+ * @param {string} [uaOverride]
+ * @returns {"chrome" | "edge" | "firefox" | "safari"}
  */
-export function detectBrowserKind() {
-  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+export function detectBrowserKind(uaOverride) {
+  const ua =
+    typeof uaOverride === "string"
+      ? uaOverride
+      : typeof navigator !== "undefined"
+        ? navigator.userAgent || ""
+        : "";
   if (/Firefox\//i.test(ua)) {
     return "firefox";
   }
-  if (/Edg\//i.test(ua)) {
+  if (/Edg(?:A|iOS)?\//i.test(ua)) {
     return "edge";
   }
+  if (
+    /Safari\//i.test(ua) &&
+    !/(?:Chrome|Chromium|CriOS|FxiOS|OPR|Opera|Vivaldi|Brave)\//i.test(ua)
+  ) {
+    return "safari";
+  }
+  if (
+    typeof uaOverride !== "string" &&
+    typeof api?.runtime?.sendNativeMessage === "function" &&
+    typeof api?.runtime?.connectNative !== "function"
+  ) {
+    return "safari";
+  }
   return "chrome";
+}
+
+/**
+ * 判断当前是否应走 Safari App Extension 单次请求-响应模式（`sendNativeMessage`）。
+ * @param {string} browserKind
+ * @param {any} [runtime]
+ * @returns {boolean}
+ */
+export function shouldUseOneShotNativeMessaging(browserKind, runtime = api?.runtime) {
+  if (browserKind === "safari") {
+    return true;
+  }
+  return (
+    typeof runtime?.sendNativeMessage === "function" &&
+    typeof runtime?.connectNative !== "function"
+  );
 }
 
 /**
@@ -29,18 +65,121 @@ export function detectBrowserKind() {
  */
 export class NativeBridgeClient {
   /**
-   * @param {{ onHostQuery?: (frame: Record<string, any>) => Promise<Record<string, any> | null> }} [options]
+   * @param {{
+   *   onHostQuery?: (frame: Record<string, any>) => Promise<Record<string, any> | null>,
+   *   browser?: "chrome" | "edge" | "firefox" | "safari",
+   *   runtime?: any,
+   * }} [options]
    */
   constructor(options = {}) {
-    this.browser = detectBrowserKind();
+    this.runtime = options.runtime || null;
+    this.browser = options.browser || detectBrowserKind();
     this.nextId = 1;
     this.onHostQuery = typeof options.onHostQuery === "function" ? options.onHostQuery : null;
   }
 
+  _runtime() {
+    return this.runtime || api?.runtime;
+  }
+
+  _buildMessage(id, type, payload = {}) {
+    const extraHandshake =
+      type === "hello" || type === "ping"
+        ? {
+            protocolVersion: NATIVE_PROTOCOL_VERSION,
+            capabilities: [...EXTENSION_CAPABILITIES],
+          }
+        : {};
+    return {
+      id,
+      type,
+      browser: this.browser,
+      extensionVersion: EXTENSION_VERSION,
+      ...extraHandshake,
+      ...payload,
+    };
+  }
+
+  async _requestOneShot(id, message, timeoutMs) {
+    const runtime = this._runtime();
+    if (!runtime || typeof runtime.sendNativeMessage !== "function") {
+      throw new Error("Native Messaging API unavailable");
+    }
+    const targetAppId = this.browser === "safari" ? SAFARI_NATIVE_APP_ID : NATIVE_HOST_NAME;
+    const isBrowserPromiseRuntime =
+      typeof globalThis.browser !== "undefined" && runtime === globalThis.browser.runtime;
+    let timer;
+    try {
+      const reply = await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          fn(val);
+        };
+        timer = setTimeout(
+          () => finish(reject, new Error("Native Messaging request timed out")),
+          timeoutMs,
+        );
+        try {
+          if (isBrowserPromiseRuntime) {
+            // 标准 browser.* Promise API：严格单次 2 参调用，绝不二次重发
+            const maybePromise = runtime.sendNativeMessage(targetAppId, message);
+            if (maybePromise && typeof maybePromise.then === "function") {
+              maybePromise.then(
+                (res) => finish(resolve, res),
+                (err) => finish(reject, err instanceof Error ? err : new Error(String(err))),
+              );
+            } else if (maybePromise && typeof maybePromise === "object") {
+              finish(resolve, maybePromise);
+            } else {
+              finish(reject, new Error("Unexpected Native Messaging reply"));
+            }
+            return;
+          }
+          // 回调式 chrome.* 或自定义注入 runtime：单次 3 参调用，同时兼容回调与 Promise 返回值
+          const maybePromise = runtime.sendNativeMessage(targetAppId, message, (res) => {
+            if (runtime.lastError) {
+              finish(reject, new Error(runtime.lastError.message || "Native host error"));
+            } else {
+              finish(resolve, res);
+            }
+          });
+          if (maybePromise && typeof maybePromise.then === "function") {
+            maybePromise.then(
+              (res) => finish(resolve, res),
+              (err) => finish(reject, err instanceof Error ? err : new Error(String(err))),
+            );
+          }
+        } catch (err) {
+          finish(reject, err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+      if (!reply || typeof reply !== "object") {
+        throw new Error("Unexpected Native Messaging reply");
+      }
+      if (reply.id !== undefined && reply.id !== id) {
+        throw new Error("Unexpected Native Messaging reply");
+      }
+      return reply;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // Windows 更新时需替换宿主程序。端口仅在本次请求期间存活，超时或断线不影响并发交接。
+  // Safari Web Extension 走 App Extension 单次请求-响应（sendNativeMessage）。
   async request(type, payload = {}, timeoutMs = 4000) {
     const id = this.nextId++;
-    const port = api.runtime.connectNative(NATIVE_HOST_NAME);
+    const message = this._buildMessage(id, type, payload);
+    const runtime = this._runtime();
+    if (shouldUseOneShotNativeMessaging(this.browser, runtime)) {
+      return this._requestOneShot(id, message, timeoutMs);
+    }
+    if (!runtime || typeof runtime.connectNative !== "function") {
+      throw new Error("Native Messaging API unavailable");
+    }
+    const port = runtime.connectNative(NATIVE_HOST_NAME);
     let timer;
     let settled = false;
     const pendingHostQueries = new Set();
@@ -53,7 +192,7 @@ export class NativeBridgeClient {
         };
         timer = setTimeout(() => finish(reject, new Error("Native Messaging request timed out")), timeoutMs);
         port.onDisconnect.addListener(() => {
-          const error = api.runtime.lastError || port.error;
+          const error = runtime.lastError || port.error;
           finish(reject, new Error(error?.message || "Native host disconnected"));
         });
         port.onMessage.addListener((reply) => {
@@ -99,21 +238,7 @@ export class NativeBridgeClient {
             finish(reject, new Error("Unexpected Native Messaging reply"));
           }
         });
-        const extraHandshake =
-          type === "hello" || type === "ping"
-            ? {
-                protocolVersion: NATIVE_PROTOCOL_VERSION,
-                capabilities: [...EXTENSION_CAPABILITIES],
-              }
-            : {};
-        port.postMessage({
-          id,
-          type,
-          browser: this.browser,
-          extensionVersion: EXTENSION_VERSION,
-          ...extraHandshake,
-          ...payload,
-        });
+        port.postMessage(message);
       });
     } finally {
       clearTimeout(timer);

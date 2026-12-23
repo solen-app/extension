@@ -257,17 +257,26 @@ export function applyCookieSiteAuthorization({
  * 判断 Cookie Store ID 是否属于严格允许的普通浏览默认 Store。
  * - Chromium 普通窗口唯一默认 Store 为 `"0"`；
  * - Firefox 普通非容器默认 Store 为 `"firefox-default"`；
- * - 任何无痕 Store（`"1"`、`"firefox-private"`）、Firefox 私密/隔离容器（`"firefox-container-*"`）或未知 ID 一律拒绝。
+ * - Safari 仅允许明确普通 Store 标识（`"0"`、`"default"`、`"persistent-*"`），对未知无归属 UUID 保守拒绝；
+ * - 任何无痕 Store（`"1"`、`"firefox-private"`、含 `private`/`incognito`/`ephemeral`）与隔离容器（`"firefox-container-*"`）一律拒绝。
  *
  * @param {string | null | undefined} storeId
+ * @param {string} [browser]
  * @returns {boolean}
  */
-export function isNormalDefaultCookieStore(storeId) {
+export function isNormalDefaultCookieStore(storeId, browser = "") {
   if (typeof storeId !== "string" || !storeId) {
     return false;
   }
-  if (isPrivateCookieStore(storeId)) {
+  const kind = String(browser || "").toLowerCase();
+  if (isPrivateCookieStore(storeId, kind)) {
     return false;
+  }
+  if (kind === "safari") {
+    if (storeId.startsWith("firefox-container-")) {
+      return false;
+    }
+    return storeId === "0" || storeId === "default" || /^persistent-/i.test(storeId);
   }
   return storeId === "0" || storeId === "firefox-default";
 }
@@ -278,9 +287,10 @@ export function isNormalDefaultCookieStore(storeId) {
  *
  * @param {Array<{ id?: string, tabIds?: number[], incognito?: boolean }>} stores
  * @param {Array<{ id?: number, incognito?: boolean }>} [tabs]
+ * @param {{ browser?: string }} [options]
  * @returns {string[]}
  */
-export function selectNormalCookieStoreIds(stores, tabs = []) {
+export function selectNormalCookieStoreIds(stores, tabs = [], options = {}) {
   if (!Array.isArray(stores) || stores.length === 0) {
     return [];
   }
@@ -292,10 +302,15 @@ export function selectNormalCookieStoreIds(stores, tabs = []) {
       }
     }
   }
+  const browserKind = String(options.browser || "").toLowerCase();
   const out = [];
   const seen = new Set();
   for (const store of stores) {
-    if (!store || store.incognito === true || !isNormalDefaultCookieStore(store.id)) {
+    if (!store || store.incognito === true) {
+      continue;
+    }
+    const id = typeof store.id === "string" ? store.id : "";
+    if (!isNormalDefaultCookieStore(id, browserKind)) {
       continue;
     }
     if (
@@ -305,9 +320,9 @@ export function selectNormalCookieStoreIds(stores, tabs = []) {
     ) {
       continue;
     }
-    if (!seen.has(store.id)) {
-      seen.add(store.id);
-      out.push(store.id);
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
     }
   }
   return out;

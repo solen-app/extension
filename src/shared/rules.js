@@ -92,13 +92,20 @@ function extractExtFromName(name) {
 /**
  * 判断 Cookie Store ID 是否属于无痕/私密浏览上下文。
  * - Firefox 固定为 `"firefox-private"`（严禁把 `"firefox-default"` 或 Multi-Account Containers 的 `"firefox-container-*"` 当作私密 Store）；
+ * - Safari 仅将明确带有私密特征（`private` / `incognito` / `ephemeral`）的 Store ID 判为私密，
+ *   避免将 `"default"` / `"persistent-*"` 普通 Store 误判为私密 Store；
  * - Chromium 默认普通 Store 为 `"0"`，无痕窗口使用独立的非 `"0"` Store。
  * @param {string | null | undefined} storeId
+ * @param {string} [browser]
  * @returns {boolean}
  */
-export function isPrivateCookieStore(storeId) {
+export function isPrivateCookieStore(storeId, browser = "") {
   if (typeof storeId !== "string" || !storeId) {
     return false;
+  }
+  const kind = String(browser || "").toLowerCase();
+  if (kind === "safari") {
+    return /(?:private|incognito|ephemeral)/i.test(storeId);
   }
   if (storeId === "firefox-private") {
     return true;

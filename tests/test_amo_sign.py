@@ -353,6 +353,10 @@ def test_unlisted_zip_injects_update_url_without_polluting_listed_manifest(tmp_p
     assert meta["firefox_id"] == "browser-extension@solenapp.org"
 
     with zipfile.ZipFile(unlisted_a) as zf:
+        names = set(zf.namelist())
+        assert "manifest.chromium.json" not in names
+        assert "manifest.firefox.json" not in names
+        assert "manifest.safari.json" not in names
         unlisted_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
     assert (
         unlisted_manifest["browser_specific_settings"]["gecko"]["update_url"]
@@ -445,6 +449,7 @@ def test_end_to_end_amo_sign_polling_download_updates_json_and_isolated_site_syn
         f"solen-extension-chromium-store-{ver}.zip",
         f"solen-extension-firefox-{ver}.xpi",
         f"solen-extension-firefox-{ver}.zip",
+        f"solen-extension-safari-{ver}.zip",
         "updates.json",
     ]
     assert sums_entries[f"solen-extension-firefox-{ver}.xpi"] == res.xpi_sha256

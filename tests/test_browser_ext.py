@@ -39,10 +39,11 @@ def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_pat
         f"solen-extension-chromium-{ver}.zip",
         f"solen-extension-chromium-store-{ver}.zip",
         f"solen-extension-firefox-{ver}.zip",
+        f"solen-extension-safari-{ver}.zip",
     ]
 
     sums_lines = (rel_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-    assert len(sums_lines) == 3
+    assert len(sums_lines) == 4
     for line in sums_lines:
         digest, filename = line.split("  ", 1)
         assert len(digest) == 64
@@ -67,7 +68,11 @@ def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_pat
 def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_path: Path) -> None:
     first = browser_ext.build_extension(tmp_path / "first")
     second = browser_ext.build_extension(tmp_path / "second")
-    assert set(first.keys()) == {"chromium", "chromium-store", "firefox"}
+    assert set(first.keys()) == {"chromium", "chromium-store", "firefox", "safari"}
+
+    safari_only = browser_ext.build_extension(tmp_path / "safari_only", targets=("safari",))
+    assert set(safari_only.keys()) == {"safari"}
+    assert safari_only["safari"].read_bytes() == first["safari"].read_bytes()
 
     for target, zip_path in first.items():
         assert zip_path.is_file()
@@ -77,6 +82,7 @@ def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_pa
             assert "manifest.json" in names
             assert "manifest.chromium.json" not in names
             assert "manifest.firefox.json" not in names
+            assert "manifest.safari.json" not in names
             assert "background.js" in names
             assert "content.js" in names
             assert "shared/batch.js" in names
@@ -98,9 +104,16 @@ def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_pa
             elif target == "chromium-store":
                 assert "key" not in manifest
                 assert manifest["background"]["service_worker"] == "background.js"
-            else:
+            elif target == "firefox":
                 assert manifest["browser_specific_settings"]["gecko"]["id"] == "browser-extension@solenapp.org"
                 assert manifest["background"]["scripts"] == ["background.js"]
+            else:
+                assert manifest["background"]["scripts"] == ["background.js"]
+                assert manifest["background"]["type"] == "module"
+                assert manifest["background"]["persistent"] is False
+                assert "nativeMessaging" in manifest["permissions"]
+                assert "downloads" not in manifest["permissions"]
+                assert "webRequest" not in manifest["permissions"]
 
 
 def test_js_rules_and_media_drm_logic() -> None:
@@ -1849,3 +1862,318 @@ assert.equal(mSingleStreamMultiVideo.length, 0);
         check=False,
     )
     assert result.returncode == 0, f"i18n / 碎片过滤 / 多视频归属单元测试失败：{result.stderr}"
+
+
+def test_safari_native_bridge_and_background_graceful_degradation() -> None:
+    node = shutil.which("node")
+    if not node:
+        return
+    ext_src = browser_ext.EXT_SRC
+    native_url = (ext_src / "shared" / "native.js").as_uri()
+    cookies_url = (ext_src / "shared" / "cookies.js").as_uri()
+    onboarding_url = (ext_src / "shared" / "onboarding.js").as_uri()
+    rules_url = (ext_src / "shared" / "rules.js").as_uri()
+    background_url = (ext_src / "background.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+// 1. 构造 Safari MV3 沙盒环境（无 downloads、webRequest 抛异常、Promise 版 contextMenus、sendNativeMessage）
+const nativeCalls = [];
+const menuCreated = [];
+const runtimeMessageListeners = [];
+const popupUrl = "safari-web-extension://solen-test/popup/popup.html";
+
+Object.defineProperty(globalThis, "navigator", {{
+  configurable: true,
+  value: {{
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
+      "(KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+    platform: "MacIntel",
+  }},
+}});
+
+globalThis.browser = {{
+  i18n: {{
+    getMessage: (key) => key,
+  }},
+  storage: {{
+    local: {{
+      get: async () => ({{}}),
+      set: async () => undefined,
+    }},
+  }},
+  alarms: {{
+    create: () => undefined,
+    onAlarm: {{ addListener: () => undefined }},
+  }},
+  contextMenus: {{
+    removeAll: () => Promise.resolve(),
+    create: (opts) => {{ menuCreated.push(opts); }},
+    onClicked: {{ addListener: () => undefined }},
+  }},
+  cookies: {{
+    getAllCookieStores: async () => [
+      {{ id: "persistent-1", tabIds: [1], incognito: false }},
+    ],
+    getAll: async (query) => {{
+      if (query?.storeId === "persistent-1") {{
+        return [
+          {{
+            name: "sid",
+            value: "normal-secret",
+            domain: "video.example.com",
+            path: "/",
+            secure: true,
+            storeId: "persistent-1",
+          }},
+        ];
+      }}
+      return [];
+    }},
+  }},
+  tabs: {{
+    query: async () => [{{ id: 1, url: "https://video.example.com/watch", title: "Demo", incognito: false }}],
+    get: async (id) =>
+      id === 2
+        ? {{ id: 2, url: "https://video.example.com/private", title: "Private", incognito: true }}
+        : {{ id, url: "https://video.example.com/watch", title: "Demo", incognito: false }},
+    sendMessage: async () => null,
+    onCreated: {{ addListener: () => undefined }},
+    onRemoved: {{ addListener: () => undefined }},
+    onUpdated: {{ addListener: () => undefined }},
+  }},
+  webRequest: {{
+    onBeforeRequest: {{
+      addListener: () => {{
+        throw new Error("Non-persistent background content cannot listen to webRequest events.");
+      }},
+      removeListener: () => undefined,
+    }},
+    onHeadersReceived: {{
+      addListener: () => {{
+        throw new Error("Non-persistent background content cannot listen to webRequest events.");
+      }},
+      removeListener: () => undefined,
+    }},
+  }},
+  runtime: {{
+    id: "solen-safari-ext",
+    getURL: (p) => `safari-web-extension://solen-test/${{p}}`,
+    getPlatformInfo: async () => ({{ os: "mac" }}),
+    onInstalled: {{ addListener: () => undefined }},
+    onStartup: {{ addListener: () => undefined }},
+    onMessage: {{ addListener: (fn) => runtimeMessageListeners.push(fn) }},
+    sendNativeMessage: async (appId, payload) => {{
+      nativeCalls.push({{ appId, payload }});
+      if (payload.type === "hello") {{
+        const dupReq = {{ requestId: "req-1", url: "https://auth.example.com/v" }};
+        return {{
+          id: payload.id,
+          ok: true,
+          connected: true,
+          appRunning: true,
+          hostVersion: "0.7.10",
+          minExtensionVersion: "0.7.1",
+          protocolVersion: 2,
+          capabilities: ["choose_video", "site_cookies"],
+          cookieRequests: [dupReq],
+          _inlineCookieQueries: [dupReq],
+          rules: {{
+            autoTakeover: true,
+            minSizeBytes: 2000000,
+            extensions: ["zip", "mp4"],
+            excludedSites: [],
+          }},
+        }};
+      }}
+      if (payload.type === "download") {{
+        return {{ id: payload.id, ok: true, accepted: true, appRunning: true }};
+      }}
+      return {{ id: payload.id, ok: true, appRunning: true }};
+    }},
+  }},
+}};
+
+const {{ detectBrowserKind, NativeBridgeClient, shouldUseOneShotNativeMessaging }} = await import("{native_url}");
+const {{ isNormalDefaultCookieStore, selectNormalCookieStoreIds }} = await import("{cookies_url}");
+const {{ resolveOfficialDownloadUrls }} = await import("{onboarding_url}");
+const {{ isPrivateCookieStore }} = await import("{rules_url}");
+
+// 2. 验证 Safari UA、空 UA 不误判与单次请求-响应模式识别
+assert.equal(
+  detectBrowserKind(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15",
+  ),
+  "safari",
+);
+assert.equal(detectBrowserKind(""), "chrome");
+assert.equal(
+  detectBrowserKind("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"),
+  "chrome",
+);
+assert.equal(
+  detectBrowserKind("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Edg/131.0.0.0 Safari/537.36"),
+  "edge",
+);
+assert.equal(
+  detectBrowserKind("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0"),
+  "firefox",
+);
+assert.equal(shouldUseOneShotNativeMessaging("safari", globalThis.browser.runtime), true);
+assert.equal(
+  shouldUseOneShotNativeMessaging("chrome", {{ connectNative: () => null, sendNativeMessage: () => null }}),
+  false,
+);
+
+// 3. 验证 Safari Cookie Store 分类：normal persistent/default 允许，未知 UUID 与私密 Store 拒绝
+assert.equal(isPrivateCookieStore("persistent-1", "safari"), false);
+assert.equal(isPrivateCookieStore("default", "safari"), false);
+assert.equal(isPrivateCookieStore("safari-private-1", "safari"), true);
+assert.equal(isNormalDefaultCookieStore("persistent-1", "safari"), true);
+assert.equal(isNormalDefaultCookieStore("default", "safari"), true);
+assert.equal(isNormalDefaultCookieStore("unknown-uuid-123", "safari"), false);
+assert.deepEqual(
+  selectNormalCookieStoreIds(
+    [
+      {{ id: "0", tabIds: [1], incognito: false }},
+      {{ id: "persistent-1", tabIds: [5], incognito: false }},
+      {{ id: "safari-private-1", tabIds: [2], incognito: true }},
+      {{ id: "ephemeral-2", tabIds: [3], incognito: false }},
+      {{ id: "default", tabIds: [4], incognito: false }},
+      {{ id: "unknown-uuid-123", tabIds: [6], incognito: false }},
+    ],
+    [{{ id: 2, incognito: true }}, {{ id: 4, incognito: true }}],
+    {{ browser: "safari" }},
+  ),
+  ["0", "persistent-1"],
+);
+
+// 4. 验证 Safari 官方更新链接指向桌面端下载页
+const safariUrls = resolveOfficialDownloadUrls({{ platformOs: "mac", browser: "safari", uiLanguage: "zh-CN" }});
+assert.equal(safariUrls.extensionUpdateUrl, "https://solenapp.org/zh/download");
+
+// 5. 验证回调式 sendNativeMessage 严格只派发 1 次，且非 Safari 回退路径用 NATIVE_HOST_NAME
+const cbCalls = [];
+const cbClient = new NativeBridgeClient({{
+  browser: "chrome",
+  runtime: {{
+    sendNativeMessage: (appId, msg, cb) => {{
+      cbCalls.push({{ appId, msg }});
+      setTimeout(() => cb({{ id: msg.id, ok: true }}), 5);
+    }},
+  }},
+}});
+const cbReply = await cbClient.request("ping", {{}}, 500);
+assert.equal(cbReply.ok, true);
+assert.equal(cbCalls.length, 1);
+assert.equal(cbCalls[0].appId, "org.solenapp.solen");
+
+const timeoutClient = new NativeBridgeClient({{
+  browser: "safari",
+  runtime: {{
+    sendNativeMessage: () => new Promise(() => {{}}),
+  }},
+}});
+await assert.rejects(() => timeoutClient.request("ping", {{}}, 30), /timed out/);
+
+// 6. 加载真实 background.js：确认缺失 downloads 且 webRequest 抛异常时零崩溃，首开即含去重后的待授权请求
+await import("{background_url}");
+await new Promise((r) => setTimeout(r, 30));
+
+assert.equal(menuCreated.length, 2);
+assert.ok(
+  nativeCalls.some(
+    (c) =>
+      c.appId === "app.solen.desktop.safari" &&
+      c.payload.type === "hello" &&
+      c.payload.browser === "safari",
+  ),
+);
+assert.equal(runtimeMessageListeners.length, 1);
+
+const popupState = await new Promise((resolve) => {{
+  runtimeMessageListeners[0](
+    {{ type: "popup_state" }},
+    {{ id: "solen-safari-ext", url: popupUrl }},
+    resolve,
+  );
+}});
+assert.equal(popupState.ok, true);
+assert.equal(popupState.browser, "safari");
+assert.equal(popupState.capabilities.autoTakeoverSupported, false);
+assert.equal(popupState.capabilities.webRequestSupported, false);
+assert.equal(popupState.host.appRunning, true);
+assert.equal(popupState.cookieAuth.pendingRequests.length, 1);
+assert.equal(popupState.cookieAuth.pendingRequests[0].requestId, "req-1");
+
+// 7. 普通窗口（persistent-1）下载携带普通窗口 Cookie；私密窗口（无匹配私密 Store）绝不跨 Store 泄漏普通窗口 Cookie
+await new Promise((resolve) => {{
+  runtimeMessageListeners[0](
+    {{
+      type: "dom_media",
+      pageUrl: "https://video.example.com/watch",
+      items: [{{ url: "https://video.example.com/stream.mp4", title: "Sample" }}],
+    }},
+    {{ tab: {{ id: 1, url: "https://video.example.com/watch", incognito: false }}, frameId: 0 }},
+    resolve,
+  );
+}});
+const normalDownload = await new Promise((resolve) => {{
+  runtimeMessageListeners[0](
+    {{
+      type: "overlay_download_media",
+      url: "https://video.example.com/stream.mp4",
+      filename: "stream.mp4",
+    }},
+    {{
+      tab: {{ id: 1, url: "https://video.example.com/watch", incognito: false }},
+      frameId: 0,
+      url: "https://video.example.com/watch",
+    }},
+    resolve,
+  );
+}});
+assert.equal(normalDownload.ok, true);
+assert.equal(normalDownload.accepted, true);
+const normalReq = nativeCalls.findLast((c) => c.payload.type === "download");
+assert.ok(normalReq.payload.headers.some(([k, v]) => k === "Cookie" && v.includes("sid=normal-secret")));
+
+await new Promise((resolve) => {{
+  runtimeMessageListeners[0](
+    {{
+      type: "dom_media",
+      pageUrl: "https://video.example.com/private",
+      items: [{{ url: "https://video.example.com/priv.mp4", title: "Priv" }}],
+    }},
+    {{ tab: {{ id: 2, url: "https://video.example.com/private", incognito: true }}, frameId: 0 }},
+    resolve,
+  );
+}});
+const privateDownload = await new Promise((resolve) => {{
+  runtimeMessageListeners[0](
+    {{
+      type: "overlay_download_media",
+      url: "https://video.example.com/priv.mp4",
+      filename: "priv.mp4",
+    }},
+    {{
+      tab: {{ id: 2, url: "https://video.example.com/private", incognito: true }},
+      frameId: 0,
+      url: "https://video.example.com/private",
+    }},
+    resolve,
+  );
+}});
+assert.equal(privateDownload.ok, true);
+const privateReq = nativeCalls.findLast((c) => c.payload.type === "download");
+assert.equal(privateReq.payload.incognito, true);
+assert.equal(privateReq.payload.headers.some(([k]) => k.toLowerCase() === "cookie"), false);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"Safari 兼容单测失败：{result.stderr}"

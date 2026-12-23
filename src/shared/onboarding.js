@@ -126,15 +126,17 @@ export function resolveOfficialDownloadUrls(params = {}) {
   const isZh = /^zh(?:[-_]|$)/i.test(String(params.uiLanguage || "").trim());
   const langPrefix = isZh ? "/zh" : "";
   const installerSlug = platformOs === "mac" ? "macos" : platformOs === "win" ? "windows" : "linux";
-  const browserCode = ["chrome", "edge", "firefox"].includes(String(params.browser || "").toLowerCase())
-    ? String(params.browser).toLowerCase()
-    : "chrome";
+  const rawBrowser = String(params.browser || "").toLowerCase();
+  const isSafari = rawBrowser === "safari";
+  const browserCode = ["chrome", "edge", "firefox"].includes(rawBrowser) ? rawBrowser : "chrome";
   return {
     platformOs,
     downloadPageUrl: `${OFFICIAL_SITE_ORIGIN}${langPrefix}/download`,
     directInstallerUrl: `${OFFICIAL_SITE_ORIGIN}/dl/${installerSlug}`,
     portableInstallerUrl: `${OFFICIAL_SITE_ORIGIN}/dl/windows-portable`,
-    extensionUpdateUrl: `${OFFICIAL_SITE_ORIGIN}${langPrefix}/extensions/${browserCode}`,
+    extensionUpdateUrl: isSafari
+      ? `${OFFICIAL_SITE_ORIGIN}${langPrefix}/download`
+      : `${OFFICIAL_SITE_ORIGIN}${langPrefix}/extensions/${browserCode}`,
   };
 }
 

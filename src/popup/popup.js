@@ -120,6 +120,19 @@ let guideSecondaryHandler = null;
 let guideSwitchHandler = null;
 let cookieSitesExpanded = false;
 
+function updateShortcutHint(state) {
+  const autoTakeoverSupported =
+    state?.capabilities?.autoTakeoverSupported !== undefined
+      ? Boolean(state.capabilities.autoTakeoverSupported)
+      : Boolean(api?.downloads);
+  if (!autoTakeoverSupported) {
+    elShortcut.textContent = msg("shortcutHintSafari");
+    return;
+  }
+  const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+  elShortcut.textContent = msg(isMac ? "shortcutHintMac" : "shortcutHintOther");
+}
+
 function initStaticText() {
   elBtnChooseVideo.textContent = msg("btnChooseVideo");
   elRefresh.textContent = msg("btnRefresh");
@@ -136,8 +149,7 @@ function initStaticText() {
   elBtnCookieAllow.textContent = msg("cookieBtnAllowSite");
   elBtnRevokeAllCookies.textContent = msg("cookieBtnRevokeAll");
   elSelectAllText.textContent = msg("selectAllDownloadable");
-  const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
-  elShortcut.textContent = msg(isMac ? "shortcutHintMac" : "shortcutHintOther");
+  updateShortcutHint(null);
 }
 
 function showFeedback(text, isOk = false) {
@@ -264,8 +276,12 @@ function renderStatus(state) {
     portableGuideOverride = undefined;
     elStatusDot.classList.add("ok");
     elStatusTitle.textContent = msg("statusConnected");
-    const takeoverLabel = host.rules?.autoTakeover ? msg("takeoverOn") : msg("takeoverOff");
-    elStatusDetail.textContent = msg("statusConnectedDetail", [takeoverLabel]);
+    if (state.capabilities?.autoTakeoverSupported === false) {
+      elStatusDetail.textContent = msg("statusConnectedSafariDetail");
+    } else {
+      const takeoverLabel = host.rules?.autoTakeover ? msg("takeoverOn") : msg("takeoverOff");
+      elStatusDetail.textContent = msg("statusConnectedDetail", [takeoverLabel]);
+    }
     elSettings.disabled = false;
     configureGuideButtons({ visible: false });
   } else if (diag.state === "host_forbidden") {
@@ -389,6 +405,7 @@ function renderStatus(state) {
         : null,
     });
   }
+  updateShortcutHint(state);
   const incognito = Boolean(state.tab?.incognito);
   elIncognito.classList.toggle("hidden", !incognito);
 
