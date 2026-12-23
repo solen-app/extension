@@ -2,7 +2,8 @@
 
 零第三方依赖，仅使用 Python 标准库，供 `.github/workflows/release.yml` 在发版时自动上传
 `solen-extension-chromium-store-<version>.zip` 并提交审核；若目标商店已有版本正在审核中，
-则安全跳过且绝不撤销排队中的审核。
+默认安全跳过且绝不撤销排队中的审核，仅在 Chrome 显式启用 `--replace-pending` 时调用
+`:cancelSubmission` 取消待审修订后立即替换为新包。
 """
 
 from __future__ import annotations
@@ -283,6 +284,50 @@ def _exchange_chrome_access_token(
     return token.strip()
 
 
+def _extract_chrome_submitted_state(status_data: dict[str, Any]) -> str:
+    submitted_rev = status_data.get("submittedItemRevisionStatus")
+    if isinstance(submitted_rev, dict):
+        return str(cast("dict[str, Any]", submitted_rev).get("state", "")).upper()
+    return ""
+
+
+def _cancel_chrome_submission(
+    *,
+    cancel_url: str,
+    status_url: str,
+    auth_headers: dict[str, str],
+    poll_interval_sec: float,
+    poll_timeout_sec: float,
+) -> None:
+    """调用 Chrome Web Store API v2 `:cancelSubmission` 并轮询确认不再处于 `PENDING_REVIEW`。"""
+    cancel_code, _, cancel_raw = _http_request(
+        "POST",
+        cancel_url,
+        headers={**auth_headers, "Content-Type": "application/json"},
+        body=b"{}",
+    )
+    if cancel_code < 200 or cancel_code >= 300:
+        msg = (
+            f"Chrome cancelSubmission 失败（HTTP {cancel_code}）：{cancel_raw.decode('utf-8', errors='replace')[:400]}"
+        )
+        raise StorePublishError(msg)
+
+    deadline = time.monotonic() + poll_timeout_sec
+    while True:
+        st_code, _, st_raw = _http_request("GET", status_url, headers=auth_headers)
+        if st_code < 200 or st_code >= 300:
+            msg = f"Chrome 取消待审后查询状态失败（HTTP {st_code}）：{st_raw.decode('utf-8', errors='replace')[:400]}"
+            raise StorePublishError(msg)
+        st_data = _decode_json_dict(st_raw, "Chrome fetchStatus")
+        submitted_state = _extract_chrome_submitted_state(st_data)
+        if submitted_state != "PENDING_REVIEW":
+            return
+        if time.monotonic() >= deadline:
+            msg = "Chrome 取消待审提交后轮询超时（仍为 PENDING_REVIEW）"
+            raise StorePublishError(msg)
+        time.sleep(poll_interval_sec)
+
+
 def publish_chrome(
     *,
     zip_path: Path,
@@ -291,6 +336,7 @@ def publish_chrome(
     client_id: str,
     client_secret: str,
     refresh_token: str,
+    replace_pending: bool = False,
     api_base: str = DEFAULT_CHROME_API_BASE,
     token_url: str = DEFAULT_CHROME_TOKEN_URL,
     poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
@@ -315,40 +361,71 @@ def publish_chrome(
     item_q = urllib.parse.quote(extension_id, safe="")
     auth_headers = {"Authorization": f"Bearer {access_token}"}
 
-    # 1. 先查状态：若已有版本处于 PENDING_REVIEW，安全跳过，绝不撤销排队中的审核
+    # 1. 先查状态：默认若已有版本处于 PENDING_REVIEW 安全跳过；仅在 replace_pending=True 时取消待审修订
     status_url = f"{base}/v2/publishers/{pub_q}/items/{item_q}:fetchStatus"
+    cancel_url = f"{base}/v2/publishers/{pub_q}/items/{item_q}:cancelSubmission"
     st_code, _, st_raw = _http_request("GET", status_url, headers=auth_headers)
     if st_code < 200 or st_code >= 300:
         msg = f"Chrome fetchStatus 失败（HTTP {st_code}）：{st_raw.decode('utf-8', errors='replace')[:400]}"
         raise StorePublishError(msg)
     st_data = _decode_json_dict(st_raw, "Chrome fetchStatus")
-    submitted_rev = st_data.get("submittedItemRevisionStatus")
-    if isinstance(submitted_rev, dict):
-        submitted_state = str(cast("dict[str, Any]", submitted_rev).get("state", "")).upper()
-        if submitted_state == "PENDING_REVIEW":
+    submitted_state = _extract_chrome_submitted_state(st_data)
+    cancelled_pending = False
+    if submitted_state == "PENDING_REVIEW":
+        if not replace_pending:
             return {
                 "store": "chrome",
                 "status": "skipped_in_review",
                 "extension_id": extension_id,
                 "submitted_state": submitted_state,
             }
+        _cancel_chrome_submission(
+            cancel_url=cancel_url,
+            status_url=status_url,
+            auth_headers=auth_headers,
+            poll_interval_sec=poll_interval_sec,
+            poll_timeout_sec=poll_timeout_sec,
+        )
+        cancelled_pending = True
 
-    # 2. 上传新版本包
+    # 2. 上传新版本包（若存在并发进入 PENDING_REVIEW 的冲突，仅在 replace_pending=True 且未取消过时取消并重试一次）
     upload_url = f"{base}/upload/v2/publishers/{pub_q}/items/{item_q}:upload"
+    zip_bytes = zip_path.read_bytes()
     up_code, _, up_raw = _http_request(
         "POST",
         upload_url,
         headers={**auth_headers, "Content-Type": "application/zip"},
-        body=zip_path.read_bytes(),
+        body=zip_bytes,
     )
     if _looks_like_in_review_error(up_code, up_raw):
-        return {
-            "store": "chrome",
-            "status": "skipped_in_review",
-            "extension_id": extension_id,
-            "http_status": up_code,
-            "detail": up_raw.decode("utf-8", errors="replace")[:400],
-        }
+        if not replace_pending or cancelled_pending:
+            return {
+                "store": "chrome",
+                "status": "skipped_in_review",
+                "extension_id": extension_id,
+                "http_status": up_code,
+                "detail": up_raw.decode("utf-8", errors="replace")[:400],
+            }
+        _cancel_chrome_submission(
+            cancel_url=cancel_url,
+            status_url=status_url,
+            auth_headers=auth_headers,
+            poll_interval_sec=poll_interval_sec,
+            poll_timeout_sec=poll_timeout_sec,
+        )
+        cancelled_pending = True
+        up_code, _, up_raw = _http_request(
+            "POST",
+            upload_url,
+            headers={**auth_headers, "Content-Type": "application/zip"},
+            body=zip_bytes,
+        )
+        if _looks_like_in_review_error(up_code, up_raw):
+            msg = (
+                f"Chrome 取消待审后重试上传仍遇审核冲突（HTTP {up_code}）："
+                f"{up_raw.decode('utf-8', errors='replace')[:400]}"
+            )
+            raise StorePublishError(msg)
     if up_code < 200 or up_code >= 300:
         msg = f"Chrome 上传扩展包失败（HTTP {up_code}）：{up_raw.decode('utf-8', errors='replace')[:400]}"
         raise StorePublishError(msg)
@@ -399,13 +476,16 @@ def publish_chrome(
         raise StorePublishError(msg)
     pub_data = _decode_json_dict(pub_raw, "Chrome publish")
 
-    return {
+    result: dict[str, Any] = {
         "store": "chrome",
         "status": "submitted",
         "extension_id": extension_id,
         "crx_version": up_data.get("crxVersion", ""),
         "state": pub_data.get("state", ""),
     }
+    if cancelled_pending:
+        result["cancelled_pending"] = True
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -441,6 +521,12 @@ def main(argv: list[str] | None = None) -> int:
     chrome_p.add_argument("--token-url", type=str, default=DEFAULT_CHROME_TOKEN_URL)
     chrome_p.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL_SEC)
     chrome_p.add_argument("--poll-timeout", type=float, default=DEFAULT_POLL_TIMEOUT_SEC)
+    chrome_p.add_argument(
+        "--replace-pending",
+        action="store_true",
+        default=False,
+        help="显式取消处于 PENDING_REVIEW 的待审提交并立即上传发布本次新包",
+    )
 
     args = parser.parse_args(argv)
     if args.cmd == "edge":
@@ -465,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
             client_id=os.environ.get("CHROME_CLIENT_ID", "").strip(),
             client_secret=os.environ.get("CHROME_CLIENT_SECRET", "").strip(),
             refresh_token=os.environ.get("CHROME_REFRESH_TOKEN", "").strip(),
+            replace_pending=bool(args.replace_pending),
             api_base=args.api_base,
             token_url=args.token_url,
             poll_interval_sec=args.poll_interval,

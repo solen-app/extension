@@ -18,7 +18,7 @@ def test_verify_extension_matches_contract_and_locales() -> None:
     core_env = os.environ.get("SOLEN_CORE_DIR")
     core_dir = Path(core_env) if core_env else None
     info = browser_ext.verify_extension(solen_core=core_dir)
-    assert info["version"] == "1.0.2"
+    assert info["version"] == "1.0.3"
     assert info["min_host_version"] == "0.7.1"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
@@ -53,7 +53,7 @@ def test_package_release_outputs_versioned_zips_sha256sums_and_changelog(tmp_pat
     assert "key" not in store_manifest
 
     notes_text = notes_file.read_text(encoding="utf-8")
-    assert "chromium-store" in notes_text
+    assert "solenapp.org" in notes_text
 
     with pytest.raises(ValueError, match="不一致"):
         browser_ext.package_release(tmp_path / "bad_tag", tag="v0.7.5")
@@ -90,6 +90,8 @@ def test_build_extension_produces_deterministic_chromium_and_firefox_zips(tmp_pa
             assert "_locales/en/messages.json" in names
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             assert manifest["manifest_version"] == browser_ext.MANIFEST_V3
+            assert manifest["short_name"] == "Solen"
+            assert manifest["homepage_url"] == "https://solenapp.org/"
             if target == "chromium":
                 assert "key" in manifest
                 assert manifest["background"]["service_worker"] == "background.js"

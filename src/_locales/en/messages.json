@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Solen Browser Extension",
+    "message": "Solen — Download Manager & Video Downloader",
     "description": "Extension name"
   },
   "extDescription": {
-    "message": "Take over browser downloads and detect page media streams for Solen.",
+    "message": "Take over browser downloads and detect non-DRM web media (HLS/DASH/MP4) for your local Solen desktop app (solenapp.org).",
     "description": "Extension description"
   },
   "contextDownloadLink": {
