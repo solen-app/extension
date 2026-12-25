@@ -18,7 +18,7 @@ def test_verify_extension_matches_contract_and_locales() -> None:
     core_env = os.environ.get("SOLEN_CORE_DIR")
     core_dir = Path(core_env) if core_env else None
     info = browser_ext.verify_extension(solen_core=core_dir)
-    assert info["version"] == "1.0.3"
+    assert info["version"] == "1.0.4"
     assert info["min_host_version"] == "0.7.1"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"

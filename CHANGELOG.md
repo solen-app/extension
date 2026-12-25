@@ -2,6 +2,13 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.0.4] - 2026-12-25
+
+### Firefox Add-ons 公开商店正式同步与 Safari 资源包支持
+
+- **Firefox Add-ons (AMO) 公开商店全量追平**（[#29](https://github.com/solen-app/extension/pull/29)）：随 AMO 首次人工审核通过（`status: public`），发布流水线已切换为默认提交 Firefox Add-ons 公开商店（`listed`），官网（`https://solenapp.org/extensions/firefox/`）亦已同步上线官方商店一键安装入口；本版本一次性将公开商店在架版本追平至最新代码（包含 `1.0.2` / `1.0.3` 全部多视频悬浮条、多语言与清单优化），并与 Chrome Web Store、Microsoft Edge Add-ons 同步发布。
+- **macOS Safari Web Extension 确定性构建支持**（[#28](https://github.com/solen-app/extension/pull/28)）：新增 `manifest.safari.json`、单次原生消息通道与按 Cookie Store 分类逻辑，输出确定性 Safari Web Extension 资源包供 macOS 桌面端 `.appex` 封装复用。
+
 ## [1.0.3] - 2026-12-23
 
 ### 商店标题升级、Manifest 元数据补齐与官网入口优化
