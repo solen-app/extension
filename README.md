@@ -51,8 +51,9 @@ uv run --no-sync python scripts/store_assets.py render --out store/screenshots
 uv run --no-sync python scripts/store_assets.py verify
 ```
 
-推送 `v*` 标签（或在 Actions 中手动触发 `release.yml` 并填入已发版 `tag`）时，若仓库已配置对应 Secrets，流水线将自动把 `solen-extension-chromium-store-<version>.zip` 上传并提交审核（若商店已有版本正在审核中则自动安全跳过，绝不撤销排队审核）：
+推送 `v*` 标签（或在 Actions 中手动触发 `release.yml` 并填入已发版 `tag`）时，若仓库已配置对应 Secrets，流水线将自动把商店包上传并提交审核（Chrome / Edge 若已有版本正在审核中则自动安全跳过，绝不撤销排队审核；Firefox AMO 默认提交公开商店 `listed` 通道，如需为未提 `listed` 的版本补签自托管 `unlisted` `.xpi` 并同步 `updates.json`，可在 `workflow_dispatch` 中显式启用 `sign_amo_unlisted=true` 并关闭 `publish_amo_listed`）：
 
+- **Firefox Add-ons（AMO API v5，默认 `listed`）**：配置 `AMO_JWT_ISSUER`、`AMO_JWT_SECRET`。
 - **Microsoft Edge Add-ons（Publish API v1.1）**：配置 `EDGE_CLIENT_ID`、`EDGE_API_KEY`（可选 `EDGE_PRODUCT_ID`，默认 `09290f4f-1153-45ab-a9d6-82b9deb78a58`）。
 - **Chrome Web Store（API v2）**：配置 `CHROME_CLIENT_ID`、`CHROME_CLIENT_SECRET`、`CHROME_REFRESH_TOKEN`（可选 `CHROME_PUBLISHER_ID`、`CHROME_EXTENSION_ID`，已内置公开默认值）。
 

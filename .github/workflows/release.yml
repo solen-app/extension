@@ -11,7 +11,12 @@ on:
         required: false
         type: string
       publish_amo_listed:
-        description: "同时向 Mozilla AMO 公开商店目录（listed）提交当前版本审核（需已配置 AMO_JWT_*）"
+        description: "自动向 Mozilla AMO 公开商店目录（listed）提交当前版本审核（需已配置 AMO_JWT_*）"
+        required: false
+        default: true
+        type: boolean
+      sign_amo_unlisted:
+        description: "按需向 Mozilla AMO 签出自托管 unlisted .xpi 并更新 updates.json（仅在未启用 publish_amo_listed 时执行，避免同版本号冲突）"
         required: false
         default: false
         type: boolean
@@ -108,8 +113,9 @@ jobs:
           (cd dist/release && sha256sum -c SHA256SUMS)
           ls -lh dist/release
 
-      - name: Mozilla AMO 官方签名 .xpi 与 updates.json 生成（按需启用）
+      - name: Mozilla AMO 自托管签名 .xpi 与 updates.json 生成（仅手动启用 sign_amo_unlisted 时）
         id: amo
+        if: github.event_name == 'workflow_dispatch' && inputs.sign_amo_unlisted == true
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
           VERSION: ${{ steps.pkg.outputs.version }}
@@ -226,19 +232,28 @@ jobs:
             fi
           fi
 
-      - name: 向 Mozilla AMO 公开商店目录提交 listed 审核（按需启用）
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_amo_listed == true
+      - name: 自动发布至 Mozilla AMO 公开商店目录（listed，配置 AMO_JWT_* Secrets 时）
+        id: publish_amo
+        continue-on-error: true
+        if: >-
+          steps.meta.outputs.release_tag != '' &&
+          (github.event_name == 'push' || inputs.publish_amo_listed != false)
         env:
-          AMO_SCRIPT: ${{ steps.amo.outputs.amo_script }}
+          WORKFLOW_SHA: ${{ github.sha }}
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
           if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
-            echo "::error title=缺少 AMO 密钥::启用 publish_amo_listed 时必须配置 AMO_JWT_ISSUER 与 AMO_JWT_SECRET。"
-            exit 1
+            echo "::warning title=未配置 Mozilla AMO 密钥::尚未设置 AMO_JWT_ISSUER 与 AMO_JWT_SECRET Secrets，本次跳过 Mozilla AMO 公开商店（listed）自动提审。配置后可通过 workflow_dispatch 输入对应 tag 一键补推。"
+            exit 0
           fi
-          script_path="${AMO_SCRIPT:-scripts/amo_sign.py}"
-          PYTHONPATH=scripts uv run --no-sync python "$script_path" publish-listed --store-dir store
+          amo_script="scripts/amo_sign.py"
+          if [ ! -f "$amo_script" ]; then
+            git fetch --depth=1 origin "$WORKFLOW_SHA"
+            git show "${WORKFLOW_SHA}:scripts/amo_sign.py" > "$RUNNER_TEMP/amo_sign.py"
+            amo_script="$RUNNER_TEMP/amo_sign.py"
+          fi
+          PYTHONPATH=scripts uv run --no-sync python "$amo_script" publish-listed --store-dir store
 
       - name: 自动发布至 Microsoft Edge Add-ons 商店（配置 EDGE_* Secrets 时）
         id: publish_edge
@@ -303,7 +318,10 @@ jobs:
             "${extra_args[@]}"
 
       - name: 汇总官方商店自动发布结果
-        if: steps.publish_edge.outcome == 'failure' || steps.publish_chrome.outcome == 'failure'
+        if: >-
+          steps.publish_amo.outcome == 'failure' ||
+          steps.publish_edge.outcome == 'failure' ||
+          steps.publish_chrome.outcome == 'failure'
         run: |
-          echo "::error title=部分官方商店自动发布失败::Edge=${{ steps.publish_edge.outcome }} Chrome=${{ steps.publish_chrome.outcome }}，请展开上方对应商店步骤日志排查。"
+          echo "::error title=部分官方商店自动发布失败::AMO=${{ steps.publish_amo.outcome }} Edge=${{ steps.publish_edge.outcome }} Chrome=${{ steps.publish_chrome.outcome }}，请展开上方对应商店步骤日志排查。"
           exit 1
