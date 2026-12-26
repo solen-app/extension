@@ -1870,10 +1870,15 @@ if (api?.contextMenus?.onClicked) {
 if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
   const onBeforeRequestListener = (details) => {
     const now = Date.now();
-    requests.observe(details, now, () => downloadSource(details, now));
+    const handoffFrom = requests.observe(details, now, () => downloadSource(details, now));
     // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
-    for (const { item, requestId } of pendingDownloads.values()) {
-      if (requestId === undefined && item.url === details.url) matchDownload(item);
+    for (const entry of pendingDownloads.values()) {
+      if (handoffFrom && entry.requestId === handoffFrom) {
+        entry.requestId = details.requestId;
+        matchDownload(entry.item, details.requestId);
+      } else if (entry.requestId === undefined && entry.item.url === details.url) {
+        matchDownload(entry.item);
+      }
     }
   };
   const onBeforeSendHeadersListener = (details) => {
@@ -1917,16 +1922,29 @@ if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
     let contentType = "";
     let contentRange = "";
     let sizeBytes = null;
+    let locationHeader = "";
+    let locationAmbiguous = false;
     for (const h of headers) {
       const name = String(h.name || "").toLowerCase();
       if (name === "content-type") contentType = String(h.value || "");
       if (name === "content-range") contentRange = String(h.value || "");
+      if (name === "location") {
+        const value = String(h.value || "").trim();
+        if (value) {
+          if (locationHeader && locationHeader !== value) {
+            locationAmbiguous = true;
+          } else {
+            locationHeader = value;
+          }
+        }
+      }
       if (name === "content-length") {
         const parsed = Number(h.value);
         if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
       }
     }
-    requests.observe({ ...details, sizeBytes });
+    const redirectUrl = locationAmbiguous ? "" : locationHeader;
+    requests.observe({ ...details, sizeBytes, redirectUrl });
     for (const { item, requestId } of pendingDownloads.values()) {
       if (requestId === details.requestId) matchDownload(item, requestId);
     }
@@ -2006,6 +2024,24 @@ if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
         console.debug("Solen webRequest.onBeforeSendHeaders unavailable", err);
       }
     }
+    if (api.webRequest.onErrorOccurred) {
+      try {
+        api.webRequest.onErrorOccurred.addListener(
+          (details) => {
+            if (
+              details?.requestId &&
+              details.error !== "net::ERR_ABORTED" &&
+              details.error !== "NS_BINDING_ABORTED"
+            ) {
+              requests.clearRedirectTarget(details.requestId);
+            }
+          },
+          { urls: ["http://*/*", "https://*/*"] },
+        );
+      } catch (err) {
+        console.debug("Solen webRequest.onErrorOccurred unavailable", err);
+      }
+    }
   } catch (err) {
     if (beforeRequestAttached && api.webRequest.onBeforeRequest?.removeListener) {
       try {
@@ -2040,6 +2076,7 @@ if (api.tabs) {
     setTimeout(() => pendingOpeners.delete(id), METHOD_CACHE_TTL_MS);
   });
   api.tabs.onRemoved.addListener((tabId) => {
+    requests.invalidateTabRedirects(tabId);
     tabMedia.delete(tabId);
     altBypassByTab.delete(tabId);
     tabLastFeedback.delete(tabId);
@@ -2051,6 +2088,9 @@ if (api.tabs) {
     void maybeClearSessionOverlayOverrides(tabId);
   });
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.url && changeInfo.url !== "about:blank") {
+      requests.invalidateTabRedirects(tabId);
+    }
     if (changeInfo.status === "loading" || changeInfo.url) {
       const url = changeInfo.url || tab.url;
       // 新标签的初始空白页可能先于目标地址加载。

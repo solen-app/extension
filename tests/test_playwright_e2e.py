@@ -138,6 +138,32 @@ FEED_PAGE_HTML = """<!doctype html>
 """
 
 
+REDIRECT_DOWNLOAD_HTML = """<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Cross-Origin Anchor Download</title>
+  </head>
+  <body>
+    <button id="btn-js-anchor-download" type="button">Download DMG</button>
+    <form id="form-post-export" method="POST" action="/api/post-export">
+      <button id="btn-post-export" type="submit">POST Export</button>
+    </form>
+    <script>
+      document.getElementById("btn-js-anchor-download").addEventListener("click", () => {
+        const a = document.createElement("a");
+        a.href = "/api/releases/stable/1.33.0/Zed-aarch64.dmg?";
+        a.download = "Zed-aarch64.dmg";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      });
+    </script>
+  </body>
+</html>
+"""
+
+
 class _RequestCounter:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -215,6 +241,33 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == "/redirect-download.html":
+            body = REDIRECT_DOWNLOAD_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/releases/stable/1.33.0/Zed-aarch64.dmg":
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{self.cross_port}/step2/Zed-aarch64.dmg")
+            self.end_headers()
+            return
+        if path == "/step2/Zed-aarch64.dmg":
+            self.send_response(302)
+            self.send_header("Location", "/final/Zed-aarch64.dmg")
+            self.end_headers()
+            return
+        if path == "/final/Zed-aarch64.dmg":
+            body = b"\x00" * 2_500_000
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", "attachment; filename=Zed-aarch64.dmg")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/media/tiny-range.mp4":
             body = b"\x00" * 825
             self.send_response(206)
@@ -230,6 +283,21 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if self.counter is not None:
+            self.counter.record(f"POST:{path}")
+        content_len = int(self.headers.get("Content-Length", "0") or "0")
+        if content_len > 0:
+            _ = self.rfile.read(content_len)
+        if path == "/api/post-export":
+            self.send_response(303)
+            self.send_header("Location", f"http://127.0.0.1:{self.cross_port}/step2/Zed-aarch64.dmg")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
 
 
 @dataclass(frozen=True)
@@ -265,7 +333,12 @@ def built_extensions(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="module")
 def media_servers() -> Iterator[LocalMediaServers]:
     counter = _RequestCounter()
-    cross_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LocalTestHandler)
+
+    class _CrossHandler(_LocalTestHandler):
+        pass
+
+    _CrossHandler.counter = counter
+    cross_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CrossHandler)
     cross_port = int(cross_srv.server_address[1])
 
     class _MainHandler(_LocalTestHandler):
@@ -1586,4 +1659,48 @@ def test_overlay_transparent_mask_multi_video_spa_and_host_toggle(
         page.mouse.click(span3["first"] + 28, y3)
         req3 = harness.wait_for_host_request(lambda m: m.get("type") == "download")
         assert str(req3["url"]).endswith("/media/333333333333/master.m3u8")
+        page.close()
+
+
+def test_chromium_cross_origin_anchor_download_redirect_takeover(
+    built_extensions: Path,
+    media_servers: LocalMediaServers,
+    tmp_path: Path,
+) -> None:
+    """实测 Chromium 同源 <a download> 跨源 307->302->200 切换 requestId 时的自动接管与 POST 303 放行。"""
+    rules = {
+        "autoTakeover": True,
+        "minSizeBytes": 2_000_000,
+        "extensions": ["dmg", "zip"],
+        "excludedSites": [],
+    }
+    with launch_extension_harness(
+        "chromium",
+        built_extensions,
+        tmp_path,
+        install_manifest=True,
+        initial_config={"mode": "ready", "hostVersion": "0.8.0", "rules": rules},
+    ) as harness:
+        page = harness.context.new_page()
+        cdp = harness.context.new_cdp_session(page)
+        cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+        page.goto(f"{media_servers.origin_base}/redirect-download.html", wait_until="domcontentloaded")
+
+        # 1. 同源 <a download> 经跨源 307 -> 302 -> 200，必须自动接管并将最终地址交给 Solen
+        harness.clear_host_log()
+        page.click("#btn-js-anchor-download")
+        dl_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+        assert dl_req.get("mode") == "auto"
+        assert dl_req.get("method") == "GET"
+        assert dl_req.get("url") == f"http://127.0.0.1:{media_servers.cross_port}/final/Zed-aarch64.dmg"
+        assert dl_req.get("filename") == "Zed-aarch64.dmg"
+
+        # 2. 对照组：POST -> 303 跨源 -> 302 -> 200（即使重定向后变成 GET）绝不能接管
+        harness.clear_host_log()
+        before_final = media_servers.counter.get("/final/Zed-aarch64.dmg")
+        page.click("#btn-post-export")
+        media_servers.wait_path_hits("/final/Zed-aarch64.dmg", before_final + 1, timeout_sec=6.0)
+        time.sleep(0.8)
+        post_downloads = [m for m in harness.read_host_requests() if m.get("type") == "download"]
+        assert post_downloads == [], f"POST->303->GET 不应被自动接管，但收到: {post_downloads}"
         page.close()
