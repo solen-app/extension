@@ -116,22 +116,79 @@ export function isPrivateCookieStore(storeId, browser = "") {
   return !storeId.startsWith("firefox-");
 }
 
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
 /**
- * webRequest 的 requestId 在重定向链内保持不变，DownloadItem 没有对应的 ID。
- * 只接管可唯一匹配到成功响应、且全链路均为 GET 的下载。不能用当前标签或最后一次同址请求推断。
+ * 基于当前请求地址解析 HTTP 3xx Location 目标，仅接受 http/https 并移除 fragment。
+ * 无法解析或非 http/https 时返回空串。
+ * @param {string} baseUrl
+ * @param {string | null | undefined} locationHeader
+ * @returns {string}
+ */
+export function resolveRedirectUrl(baseUrl, locationHeader) {
+  const raw = String(locationHeader || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw, baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    parsed.hash = "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * webRequest 在同源重定向链内保持 requestId 不变，但 Chromium 在同源 `<a download>`
+ * 触发跨源 3xx 重定向时会中止原请求并分配新 requestId 继续导航下载。
+ * 通过 3xx Location 在同标签页、同 Cookie Store 且无歧义前提下衔接全链路状态，
+ * 只接管可唯一匹配到成功响应、且全链路均为 GET 的下载。
  */
 export class DownloadRequests {
   byId = new Map();
 
-  // 仅新请求可以消费一次临时放行，重定向沿用发起时的决定。
+  // 仅新请求可以消费一次临时放行，同链重定向与跨 requestId 衔接沿用首跳决定。
   observe(
-    { requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes, cookieStoreId, initiator, originUrl },
+    {
+      requestId,
+      method,
+      url,
+      tabId,
+      type,
+      statusCode,
+      timeStamp,
+      sizeBytes,
+      cookieStoreId,
+      initiator,
+      originUrl,
+      redirectUrl,
+    },
     now = Date.now(),
     identify,
   ) {
     if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return;
     const prior = this.byId.get(requestId);
-    const hosts = prior?.hosts ?? new Set();
+    let predecessor = null;
+    if (!prior && statusCode === undefined && tabId >= 0) {
+      const storeKey = cookieStoreId ?? "";
+      const matched = [];
+      for (const candidate of this.byId.values()) {
+        if (now - candidate.at > METHOD_CACHE_TTL_MS) continue;
+        if (candidate.tabId !== tabId) continue;
+        if (candidate.redirectUrl !== url) continue;
+        if (candidate.responded || candidate.downloadId !== undefined) continue;
+        if ((candidate.cookieStoreId ?? "") !== storeKey) continue;
+        matched.push(candidate);
+      }
+      if (matched.length === 1) {
+        predecessor = matched[0];
+        this.byId.delete(predecessor.requestId);
+      }
+    }
+    const base = prior ?? predecessor;
+    const hosts = new Set(base?.hosts ?? []);
     hosts.add(extractHttpHost(url));
     const isHttps = String(url || "").trim().toLowerCase().startsWith("https:");
     const rawInitiator = String(initiator || originUrl || "").trim();
@@ -142,20 +199,24 @@ export class DownloadRequests {
       : isOpaqueWebOrigin
         ? "null"
         : "";
+    const nextRedirectUrl = REDIRECT_STATUS_CODES.has(statusCode)
+      ? resolveRedirectUrl(url, redirectUrl)
+      : "";
     this.byId.set(requestId, {
       hosts,
       requestId,
-      origin: prior ? prior.origin : identify?.(),
-      initiator: prior ? prior.initiator : webInitiator,
-      cookieStoreId: prior ? prior.cookieStoreId : cookieStoreId,
-      initial: prior?.initial ?? url,
-      sawHttps: Boolean(prior?.sawHttps) || isHttps,
-      started: prior?.started ?? Math.floor(timeStamp),
+      origin: base ? base.origin : identify?.(),
+      initiator: prior ? prior.initiator : predecessor ? predecessor.initiator || webInitiator : webInitiator,
+      cookieStoreId: base ? base.cookieStoreId : cookieStoreId,
+      initial: base?.initial ?? url,
+      sawHttps: Boolean(base?.sawHttps) || isHttps,
+      started: base ? base.started : Math.floor(timeStamp),
       sizeBytes,
       url,
-      tabId: prior?.tabId ?? tabId,
-      get: method === "GET" && (prior ? prior.get : statusCode === undefined),
+      tabId: base?.tabId ?? tabId,
+      get: method === "GET" && (prior ? prior.get : statusCode === undefined && (!predecessor || predecessor.get)),
       responded: statusCode >= 200 && statusCode < 300,
+      redirectUrl: nextRedirectUrl,
       at: now,
     });
     if (this.byId.size > 512) this.prune(now);

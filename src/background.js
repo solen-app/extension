@@ -1917,16 +1917,29 @@ if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
     let contentType = "";
     let contentRange = "";
     let sizeBytes = null;
+    let locationHeader = "";
+    let locationAmbiguous = false;
     for (const h of headers) {
       const name = String(h.name || "").toLowerCase();
       if (name === "content-type") contentType = String(h.value || "");
       if (name === "content-range") contentRange = String(h.value || "");
+      if (name === "location") {
+        const value = String(h.value || "").trim();
+        if (value) {
+          if (locationHeader && locationHeader !== value) {
+            locationAmbiguous = true;
+          } else {
+            locationHeader = value;
+          }
+        }
+      }
       if (name === "content-length") {
         const parsed = Number(h.value);
         if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
       }
     }
-    requests.observe({ ...details, sizeBytes });
+    const redirectUrl = locationAmbiguous ? "" : locationHeader;
+    requests.observe({ ...details, sizeBytes, redirectUrl });
     for (const { item, requestId } of pendingDownloads.values()) {
       if (requestId === details.requestId) matchDownload(item, requestId);
     }

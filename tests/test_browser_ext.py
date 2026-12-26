@@ -133,6 +133,7 @@ import {{
   isSiteExcluded,
   extractExtension,
   isPrivateCookieStore,
+  resolveRedirectUrl,
   DownloadRequests,
 }} from "{rules_url}";
 import {{
@@ -321,6 +322,250 @@ const opaqueMatched = opaqueReqs.match({{
   finalUrl: "http://victim.example.com/a.zip",
 }});
 assert.equal(opaqueMatched.initiator, "null");
+
+// 跨 requestId 重定向接力（Chromium 同源 <a download> 遇到跨源 3xx 切换为新 main_frame 请求）
+assert.equal(
+  resolveRedirectUrl("https://zed.dev/api/releases/Zed.dmg?", "/step2/Zed.dmg#frag"),
+  "https://zed.dev/step2/Zed.dmg",
+);
+assert.equal(resolveRedirectUrl("https://zed.dev/api/a", "javascript:alert(1)"), "");
+
+// 1) 同标签 GET other -> 307 跨源 -> 新 requestId main_frame 302 -> 200：完整继承首跳与全链路状态
+{{
+  const cross = new DownloadRequests();
+  let identifyCount = 0;
+  const u0 = "https://zed.dev/api/releases/stable/1.33.0/Zed-aarch64.dmg?";
+  const u1 = "https://github.com/zed-industries/zed/releases/download/v1.33.0/Zed-aarch64.dmg";
+  const u2 = "https://release-assets.githubusercontent.com/asset/Zed-aarch64.dmg";
+  cross.observe(
+    {{
+      requestId: "55",
+      method: "GET",
+      url: u0,
+      tabId: 9,
+      type: "other",
+      timeStamp: 1000,
+      initiator: "https://zed.dev",
+    }},
+    1000,
+    () => ({{ altBypass: false, id: ++identifyCount }}),
+  );
+  cross.observe(
+    {{
+      requestId: "55",
+      method: "GET",
+      url: u0,
+      tabId: 9,
+      type: "other",
+      statusCode: 307,
+      redirectUrl: u1 + "#ignored",
+    }},
+    1010,
+  );
+  cross.observe(
+    {{
+      requestId: "70",
+      method: "GET",
+      url: u1,
+      tabId: 9,
+      type: "main_frame",
+      timeStamp: 1020,
+    }},
+    1020,
+    () => ({{ altBypass: true, id: ++identifyCount }}),
+  );
+  cross.observe(
+    {{
+      requestId: "70",
+      method: "GET",
+      url: u1,
+      tabId: 9,
+      type: "main_frame",
+      statusCode: 302,
+      redirectUrl: u2,
+    }},
+    1030,
+  );
+  cross.observe(
+    {{ requestId: "70", method: "GET", url: u2, tabId: 9, type: "main_frame", timeStamp: 1040 }},
+    1040,
+  );
+  cross.observe(
+    {{
+      requestId: "70",
+      method: "GET",
+      url: u2,
+      tabId: 9,
+      type: "main_frame",
+      statusCode: 200,
+      sizeBytes: 96_082_832,
+    }},
+    1050,
+  );
+  const matched = cross.match(
+    {{ id: 101, url: u0, finalUrl: u2, startTime: new Date(1060).toISOString() }},
+    1060,
+  );
+  assert.ok(matched);
+  assert.equal(matched.initial, u0);
+  assert.equal(matched.url, u2);
+  assert.equal(matched.started, 1000);
+  assert.equal(matched.initiator, "https://zed.dev");
+  assert.equal(matched.sawHttps, true);
+  assert.equal(matched.origin.altBypass, false);
+  assert.equal(identifyCount, 1);
+  assert.deepEqual([...matched.hosts].sort(), [
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "zed.dev",
+  ]);
+  // 首跳域名命中 excludedSites 时绝不绕过
+  assert.equal(
+    shouldAutoTakeover({{
+      url: u2,
+      filename: "Zed-aarch64.dmg",
+      fileSize: 96_082_832,
+      method: "GET",
+      hosts: matched.hosts,
+      appRunning: true,
+      rules: {{ ...baseRules, extensions: ["dmg"], excludedSites: ["zed.dev"] }},
+    }}).reason,
+    "site-excluded",
+  );
+}}
+
+// 2) 跨 requestId 的 POST -> 303 -> GET 必须拒绝，绝不误接管非幂等导出
+{{
+  const crossPost = new DownloadRequests();
+  const u0 = "https://app.example.test/export";
+  const u1 = "https://cdn.example.test/export.zip";
+  crossPost.observe({{ requestId: "p1", method: "POST", url: u0, tabId: 9, type: "other", timeStamp: 1000 }}, 1000);
+  crossPost.observe(
+    {{ requestId: "p1", method: "POST", url: u0, tabId: 9, type: "other", statusCode: 303, redirectUrl: u1 }},
+    1010,
+  );
+  crossPost.observe({{ requestId: "p2", method: "GET", url: u1, tabId: 9, type: "main_frame", timeStamp: 1020 }}, 1020);
+  crossPost.observe(
+    {{ requestId: "p2", method: "GET", url: u1, tabId: 9, type: "main_frame", statusCode: 200 }},
+    1030,
+  );
+  assert.equal(crossPost.match({{ id: 102, url: u0, finalUrl: u1 }}, 1040), null);
+}}
+
+// 3) 跨 requestId 沿用首跳 Option/Alt 放行与 HTTPS 降级标记
+{{
+  const crossSec = new DownloadRequests();
+  const u0 = "https://secure.example.test/dl";
+  const u1 = "http://plain.example.test/file.zip";
+  crossSec.observe(
+    {{ requestId: "s1", method: "GET", url: u0, tabId: 12, type: "other", timeStamp: 1000 }},
+    1000,
+    () => ({{ altBypass: true }}),
+  );
+  crossSec.observe(
+    {{ requestId: "s1", method: "GET", url: u0, tabId: 12, type: "other", statusCode: 307, redirectUrl: u1 }},
+    1010,
+  );
+  crossSec.observe({{ requestId: "s2", method: "GET", url: u1, tabId: 12, type: "main_frame", timeStamp: 1020 }}, 1020);
+  crossSec.observe(
+    {{ requestId: "s2", method: "GET", url: u1, tabId: 12, type: "main_frame", statusCode: 200 }},
+    1030,
+  );
+  const matched = crossSec.match({{ id: 103, url: u0, finalUrl: u1 }}, 1040);
+  assert.ok(matched);
+  assert.equal(matched.origin.altBypass, true);
+  assert.equal(matched.sawHttps, true);
+}}
+
+// 4) 跨标签页 / 跨 Cookie Store / 歧义多前驱绝不串接
+{{
+  const isolated = new DownloadRequests();
+  const u0 = "https://a.example.test/dl";
+  const u1 = "https://b.example.test/file.zip";
+  isolated.observe(
+    {{ requestId: "t1", method: "GET", url: u0, tabId: 1, type: "other", cookieStoreId: "firefox-container-1" }},
+    1000,
+  );
+  isolated.observe(
+    {{
+      requestId: "t1",
+      method: "GET",
+      url: u0,
+      tabId: 1,
+      type: "other",
+      cookieStoreId: "firefox-container-1",
+      statusCode: 307,
+      redirectUrl: u1,
+    }},
+    1010,
+  );
+  // 不同 tabId
+  isolated.observe(
+    {{
+      requestId: "t2",
+      method: "GET",
+      url: u1,
+      tabId: 2,
+      type: "main_frame",
+      cookieStoreId: "firefox-container-1",
+    }},
+    1020,
+  );
+  isolated.observe(
+    {{
+      requestId: "t2",
+      method: "GET",
+      url: u1,
+      tabId: 2,
+      type: "main_frame",
+      cookieStoreId: "firefox-container-1",
+      statusCode: 200,
+    }},
+    1030,
+  );
+  assert.equal(isolated.match({{ id: 104, url: u0, finalUrl: u1 }}, 1040), null);
+  // 不同 cookieStoreId
+  isolated.observe(
+    {{
+      requestId: "t3",
+      method: "GET",
+      url: u1,
+      tabId: 1,
+      type: "main_frame",
+      cookieStoreId: "firefox-private",
+    }},
+    1050,
+  );
+  isolated.observe(
+    {{
+      requestId: "t3",
+      method: "GET",
+      url: u1,
+      tabId: 1,
+      type: "main_frame",
+      cookieStoreId: "firefox-private",
+      statusCode: 200,
+    }},
+    1060,
+  );
+  assert.equal(isolated.match({{ id: 105, url: u0, finalUrl: u1 }}, 1070), null);
+
+  // 同标签两条未决 3xx 指向同一 Location 时存在歧义，拒绝任意衔接
+  const ambiguous = new DownloadRequests();
+  ambiguous.observe({{ requestId: "a1", method: "POST", url: u0, tabId: 3, type: "other" }}, 1000);
+  ambiguous.observe(
+    {{ requestId: "a1", method: "POST", url: u0, tabId: 3, type: "other", statusCode: 303, redirectUrl: u1 }},
+    1010,
+  );
+  ambiguous.observe({{ requestId: "a2", method: "GET", url: u0, tabId: 3, type: "other" }}, 1015);
+  ambiguous.observe(
+    {{ requestId: "a2", method: "GET", url: u0, tabId: 3, type: "other", statusCode: 307, redirectUrl: u1 }},
+    1020,
+  );
+  ambiguous.observe({{ requestId: "a3", method: "GET", url: u1, tabId: 3, type: "main_frame" }}, 1030);
+  ambiguous.observe({{ requestId: "a3", method: "GET", url: u1, tabId: 3, type: "main_frame", statusCode: 200 }}, 1040);
+  assert.equal(ambiguous.match({{ id: 106, url: u0, finalUrl: u1 }}, 1050), null);
+}}
 
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store
 assert.equal(isPrivateCookieStore("firefox-private"), true);
