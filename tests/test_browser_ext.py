@@ -550,8 +550,9 @@ assert.equal(resolveRedirectUrl("https://zed.dev/api/a", "javascript:alert(1)"),
   );
   assert.equal(isolated.match({{ id: 105, url: u0, finalUrl: u1 }}, 1070), null);
 
-  // 同标签两条未决 3xx 指向同一 Location 时存在歧义，拒绝任意衔接
+  // 同标签两条未决 3xx 指向同一 Location 时存在歧义，新请求必须强制 fail-closed（含无 finalUrl 场景）且不消费 Alt
   const ambiguous = new DownloadRequests();
+  let ambIdentify = 0;
   ambiguous.observe({{ requestId: "a1", method: "POST", url: u0, tabId: 3, type: "other" }}, 1000);
   ambiguous.observe(
     {{ requestId: "a1", method: "POST", url: u0, tabId: 3, type: "other", statusCode: 303, redirectUrl: u1 }},
@@ -562,9 +563,106 @@ assert.equal(resolveRedirectUrl("https://zed.dev/api/a", "javascript:alert(1)"),
     {{ requestId: "a2", method: "GET", url: u0, tabId: 3, type: "other", statusCode: 307, redirectUrl: u1 }},
     1020,
   );
-  ambiguous.observe({{ requestId: "a3", method: "GET", url: u1, tabId: 3, type: "main_frame" }}, 1030);
+  const ambHandoff = ambiguous.observe(
+    {{ requestId: "a3", method: "GET", url: u1, tabId: 3, type: "main_frame" }},
+    1030,
+    () => ({{ altBypass: true, id: ++ambIdentify }}),
+  );
+  assert.equal(ambHandoff, null);
+  assert.equal(ambIdentify, 0);
   ambiguous.observe({{ requestId: "a3", method: "GET", url: u1, tabId: 3, type: "main_frame", statusCode: 200 }}, 1040);
   assert.equal(ambiguous.match({{ id: 106, url: u0, finalUrl: u1 }}, 1050), null);
+  assert.equal(ambiguous.match({{ id: 107, url: u1 }}, 1050), null);
+}}
+
+// 5) 原 requestId 被并发抢占后继续收到下一跳时，双向 fail-closed 绝不洗白 POST/排除站点/HTTPS 降级
+{{
+  const race = new DownloadRequests();
+  const u0 = "https://excluded.example.test/export";
+  const u1 = "http://mid.example.test/step2";
+  const u2 = "http://cdn.example.test/file.zip";
+  race.observe({{ requestId: "r1", method: "POST", url: u0, tabId: 7, type: "other", timeStamp: 1000 }}, 1000);
+  race.observe(
+    {{ requestId: "r1", method: "POST", url: u0, tabId: 7, type: "other", statusCode: 303, redirectUrl: u1 }},
+    1010,
+  );
+  // 另一请求 r2 抢先衔接了 r1，随后 r1 自己仍继续发出下一跳
+  const handoff = race.observe(
+    {{ requestId: "r2", method: "GET", url: u1, tabId: 7, type: "main_frame", timeStamp: 1020 }},
+    1020,
+  );
+  assert.equal(handoff, "r1");
+  race.observe({{ requestId: "r1", method: "GET", url: u1, tabId: 7, type: "other", timeStamp: 1025 }}, 1025);
+  race.observe(
+    {{ requestId: "r1", method: "GET", url: u1, tabId: 7, type: "other", statusCode: 302, redirectUrl: u2 }},
+    1030,
+  );
+  race.observe({{ requestId: "r1", method: "GET", url: u2, tabId: 7, type: "other", timeStamp: 1035 }}, 1035);
+  race.observe({{ requestId: "r1", method: "GET", url: u2, tabId: 7, type: "other", statusCode: 200 }}, 1040);
+  race.observe({{ requestId: "r2", method: "GET", url: u1, tabId: 7, type: "main_frame", statusCode: 200 }}, 1045);
+  assert.equal(race.match({{ id: 108, url: u2 }}, 1050), null);
+  assert.equal(race.match({{ id: 109, url: u0, finalUrl: u2 }}, 1050), null);
+  assert.equal(race.match({{ id: 110, url: u1 }}, 1050), null);
+}}
+
+// 6) 收窄边界：sub_frame / 同源 / 超 3s TTL / 错误中止 / 切页失效 均绝不发生跨 requestId 劫持
+{{
+  const u0 = "https://trusted.example.test/r";
+  const uSame = "https://trusted.example.test/file.zip";
+  const uCross = "https://cdn.example.test/file.zip";
+
+  // sub_frame 302 不得劫持后续 main_frame
+  const sub = new DownloadRequests();
+  let subId = 0;
+  sub.observe(
+    {{ requestId: "f1", method: "GET", url: u0, tabId: 5, type: "sub_frame" }},
+    1000,
+    () => ({{ altBypass: false }}),
+  );
+  sub.observe(
+    {{ requestId: "f1", method: "GET", url: u0, tabId: 5, type: "sub_frame", statusCode: 302, redirectUrl: uCross }},
+    1010,
+  );
+  assert.equal(
+    sub.observe(
+      {{ requestId: "f2", method: "GET", url: uCross, tabId: 5, type: "main_frame" }},
+      1020,
+      () => ({{ altBypass: true, id: ++subId }}),
+    ),
+    null,
+  );
+  assert.equal(subId, 1);
+  sub.observe({{ requestId: "f2", method: "GET", url: uCross, tabId: 5, type: "main_frame", statusCode: 200 }}, 1030);
+  assert.equal(sub.match({{ id: 111, url: uCross }}, 1040).origin.altBypass, true);
+
+  // 同源 other 307 不得跨 requestId 劫持
+  const sameOrigin = new DownloadRequests();
+  sameOrigin.observe({{ requestId: "so1", method: "GET", url: u0, tabId: 5, type: "other" }}, 1000);
+  sameOrigin.observe(
+    {{ requestId: "so1", method: "GET", url: u0, tabId: 5, type: "other", statusCode: 307, redirectUrl: uSame }},
+    1010,
+  );
+  assert.equal(
+    sameOrigin.observe({{ requestId: "so2", method: "GET", url: uSame, tabId: 5, type: "main_frame" }}, 1020),
+    null,
+  );
+
+  // 超过 3s TTL / clearRedirectTarget / invalidateTabRedirects 后不再接力
+  for (const mode of ["ttl", "error", "navigate"]) {{
+    const stale = new DownloadRequests();
+    stale.observe({{ requestId: "st1", method: "GET", url: u0, tabId: 6, type: "other" }}, 1000);
+    stale.observe(
+      {{ requestId: "st1", method: "GET", url: u0, tabId: 6, type: "other", statusCode: 307, redirectUrl: uCross }},
+      1010,
+    );
+    if (mode === "error") stale.clearRedirectTarget("st1");
+    if (mode === "navigate") stale.invalidateTabRedirects(6);
+    const tNext = mode === "ttl" ? 4500 : 1200;
+    assert.equal(
+      stale.observe({{ requestId: "st2", method: "GET", url: uCross, tabId: 6, type: "main_frame" }}, tNext),
+      null,
+    );
+  }}
 }}
 
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store

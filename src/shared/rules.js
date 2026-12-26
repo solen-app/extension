@@ -117,6 +117,24 @@ export function isPrivateCookieStore(storeId, browser = "") {
 }
 
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const REDIRECT_HANDOFF_TTL_MS = 3_000;
+
+/**
+ * 提取 http(s) URL 的规范化 origin，非法或非 http(s) 返回空串。
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+function extractHttpOrigin(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
 
 /**
  * 基于当前请求地址解析 HTTP 3xx Location 目标，仅接受 http/https 并移除 fragment。
@@ -142,14 +160,16 @@ export function resolveRedirectUrl(baseUrl, locationHeader) {
 
 /**
  * webRequest 在同源重定向链内保持 requestId 不变，但 Chromium 在同源 `<a download>`
- * 触发跨源 3xx 重定向时会中止原请求并分配新 requestId 继续导航下载。
- * 通过 3xx Location 在同标签页、同 Cookie Store 且无歧义前提下衔接全链路状态，
+ * 触发跨源 3xx 重定向时会中止原 `other` 请求并分配新 `main_frame` requestId 继续导航下载。
+ * 仅在同标签页、同 Cookie Store、跨源、短时间窗且无歧义前提下衔接全链路状态，
+ * 原 requestId 保留不可逆占位并在发生并发冲突时双向 fail-closed。
  * 只接管可唯一匹配到成功响应、且全链路均为 GET 的下载。
  */
 export class DownloadRequests {
   byId = new Map();
 
   // 仅新请求可以消费一次临时放行，同链重定向与跨 requestId 衔接沿用首跳决定。
+  // 发生跨 requestId 接力时返回前驱 requestId，供调用方同步挂起下载关联；否则返回 null。
   observe(
     {
       requestId,
@@ -168,23 +188,48 @@ export class DownloadRequests {
     now = Date.now(),
     identify,
   ) {
-    if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return;
+    if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return null;
     const prior = this.byId.get(requestId);
+    let transferredConflict = false;
+    if (prior?.transferredTo) {
+      // 原 requestId 实际未中止却已转出，说明发生并发抢占：双向 fail-closed 放行给浏览器。
+      transferredConflict = true;
+      const stolen = this.byId.get(prior.transferredTo);
+      if (stolen) {
+        stolen.get = false;
+        stolen.redirectUrl = "";
+        stolen.redirectAt = 0;
+      }
+      prior.transferredTo = "";
+    }
     let predecessor = null;
-    if (!prior && statusCode === undefined && tabId >= 0) {
+    let ambiguousPredecessor = false;
+    if (!prior && statusCode === undefined && tabId >= 0 && type === "main_frame") {
       const storeKey = cookieStoreId ?? "";
+      const targetOrigin = extractHttpOrigin(url);
       const matched = [];
       for (const candidate of this.byId.values()) {
-        if (now - candidate.at > METHOD_CACHE_TTL_MS) continue;
+        if (candidate.type !== "other") continue;
+        if (!candidate.redirectUrl || candidate.redirectUrl !== url) continue;
+        if (now - candidate.redirectAt > REDIRECT_HANDOFF_TTL_MS) continue;
         if (candidate.tabId !== tabId) continue;
-        if (candidate.redirectUrl !== url) continue;
-        if (candidate.responded || candidate.downloadId !== undefined) continue;
+        if (candidate.responded || candidate.downloadId !== undefined || candidate.transferredTo) continue;
         if ((candidate.cookieStoreId ?? "") !== storeKey) continue;
+        const srcOrigin = extractHttpOrigin(candidate.url);
+        if (!srcOrigin || !targetOrigin || srcOrigin === targetOrigin) continue;
         matched.push(candidate);
       }
       if (matched.length === 1) {
         predecessor = matched[0];
-        this.byId.delete(predecessor.requestId);
+        predecessor.redirectUrl = "";
+        predecessor.redirectAt = 0;
+        predecessor.transferredTo = requestId;
+      } else if (matched.length > 1) {
+        ambiguousPredecessor = true;
+        for (const candidate of matched) {
+          candidate.redirectUrl = "";
+          candidate.redirectAt = 0;
+        }
       }
     }
     const base = prior ?? predecessor;
@@ -199,13 +244,20 @@ export class DownloadRequests {
       : isOpaqueWebOrigin
         ? "null"
         : "";
-    const nextRedirectUrl = REDIRECT_STATUS_CODES.has(statusCode)
-      ? resolveRedirectUrl(url, redirectUrl)
-      : "";
+    const nextRedirectUrl =
+      !ambiguousPredecessor && !transferredConflict && REDIRECT_STATUS_CODES.has(statusCode)
+        ? resolveRedirectUrl(url, redirectUrl)
+        : "";
+    const effectiveGet =
+      !ambiguousPredecessor &&
+      !transferredConflict &&
+      method === "GET" &&
+      (prior ? prior.get : statusCode === undefined && (!predecessor || predecessor.get));
     this.byId.set(requestId, {
       hosts,
       requestId,
-      origin: base ? base.origin : identify?.(),
+      type,
+      origin: ambiguousPredecessor ? null : base ? base.origin : identify?.(),
       initiator: prior ? prior.initiator : predecessor ? predecessor.initiator || webInitiator : webInitiator,
       cookieStoreId: base ? base.cookieStoreId : cookieStoreId,
       initial: base?.initial ?? url,
@@ -214,12 +266,33 @@ export class DownloadRequests {
       sizeBytes,
       url,
       tabId: base?.tabId ?? tabId,
-      get: method === "GET" && (prior ? prior.get : statusCode === undefined && (!predecessor || predecessor.get)),
+      get: effectiveGet,
       responded: statusCode >= 200 && statusCode < 300,
       redirectUrl: nextRedirectUrl,
+      redirectAt: nextRedirectUrl ? now : 0,
+      transferredTo: "",
       at: now,
     });
     if (this.byId.size > 512) this.prune(now);
+    return predecessor ? predecessor.requestId : null;
+  }
+
+  clearRedirectTarget(requestId) {
+    const request = this.byId.get(requestId);
+    if (request) {
+      request.redirectUrl = "";
+      request.redirectAt = 0;
+    }
+  }
+
+  invalidateTabRedirects(tabId) {
+    if (typeof tabId !== "number" || tabId < 0) return;
+    for (const request of this.byId.values()) {
+      if (request.tabId === tabId) {
+        request.redirectUrl = "";
+        request.redirectAt = 0;
+      }
+    }
   }
 
   prune(now) {
@@ -234,6 +307,7 @@ export class DownloadRequests {
     if (item.method && item.method !== "GET") return null;
     let match;
     for (const request of this.byId.values()) {
+      if (request.transferredTo && !request.responded) continue;
       if (item.finalUrl) {
         if (request.initial !== item.url || request.url !== item.finalUrl) continue;
       } else if (request.initial !== item.url && request.url !== item.url) {

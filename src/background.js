@@ -1870,10 +1870,15 @@ if (api?.contextMenus?.onClicked) {
 if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
   const onBeforeRequestListener = (details) => {
     const now = Date.now();
-    requests.observe(details, now, () => downloadSource(details, now));
+    const handoffFrom = requests.observe(details, now, () => downloadSource(details, now));
     // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
-    for (const { item, requestId } of pendingDownloads.values()) {
-      if (requestId === undefined && item.url === details.url) matchDownload(item);
+    for (const entry of pendingDownloads.values()) {
+      if (handoffFrom && entry.requestId === handoffFrom) {
+        entry.requestId = details.requestId;
+        matchDownload(entry.item, details.requestId);
+      } else if (entry.requestId === undefined && entry.item.url === details.url) {
+        matchDownload(entry.item);
+      }
     }
   };
   const onBeforeSendHeadersListener = (details) => {
@@ -2019,6 +2024,20 @@ if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
         console.debug("Solen webRequest.onBeforeSendHeaders unavailable", err);
       }
     }
+    if (api.webRequest.onErrorOccurred) {
+      try {
+        api.webRequest.onErrorOccurred.addListener(
+          (details) => {
+            if (details?.requestId) {
+              requests.clearRedirectTarget(details.requestId);
+            }
+          },
+          { urls: ["http://*/*", "https://*/*"] },
+        );
+      } catch (err) {
+        console.debug("Solen webRequest.onErrorOccurred unavailable", err);
+      }
+    }
   } catch (err) {
     if (beforeRequestAttached && api.webRequest.onBeforeRequest?.removeListener) {
       try {
@@ -2053,6 +2072,7 @@ if (api.tabs) {
     setTimeout(() => pendingOpeners.delete(id), METHOD_CACHE_TTL_MS);
   });
   api.tabs.onRemoved.addListener((tabId) => {
+    requests.invalidateTabRedirects(tabId);
     tabMedia.delete(tabId);
     altBypassByTab.delete(tabId);
     tabLastFeedback.delete(tabId);
@@ -2065,6 +2085,7 @@ if (api.tabs) {
   });
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading" || changeInfo.url) {
+      requests.invalidateTabRedirects(tabId);
       const url = changeInfo.url || tab.url;
       // 新标签的初始空白页可能先于目标地址加载。
       if (url && url !== "about:blank") pendingOpeners.delete(tabId);
