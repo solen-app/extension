@@ -3,7 +3,7 @@
   "name": "__MSG_extName__",
   "short_name": "Solen",
   "description": "__MSG_extDescription__",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "homepage_url": "https://solenapp.org/",
   "default_locale": "en",
   "icons": {

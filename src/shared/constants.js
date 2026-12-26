@@ -2,7 +2,7 @@
 
 export const NATIVE_HOST_NAME = "org.solenapp.solen";
 export const SAFARI_NATIVE_APP_ID = "app.solen.desktop.safari";
-export const EXTENSION_VERSION = "1.0.4";
+export const EXTENSION_VERSION = "1.0.5";
 export const MIN_EXTENSION_VERSION = "0.7.1";
 export const MIN_HOST_VERSION = "0.7.1";
 export const NATIVE_PROTOCOL_VERSION = 2;

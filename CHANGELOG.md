@@ -2,6 +2,13 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.0.5] - 2026-12-26
+
+### 跨源重定向下载自动接管修复
+
+- **修复同源 `<a download>` 触发跨源 3xx 重定向时自动接管失效**（[#31](https://github.com/solen-app/extension/issues/31)、[#32](https://github.com/solen-app/extension/pull/32)）：针对使用同源下载链接经 307/302 跨源跳转至 GitHub Releases 或 CDN（如 `zed.dev` 下载页）的场景，在 `onHeadersReceived` 提取并归一化 `Location` 响应头，于同标签页、同 Cookie Store、`other -> main_frame` 跨源且 3 秒无歧义窗口内衔接切换后的 `requestId`，完整继承全链路 GET 校验、排除站点、`Option`/`Alt` 临时放行与 HTTPS 降级检测；发生并发抢占或歧义多前驱时强制 fail-closed 放行给浏览器，并补齐单元测试与真实 Chromium Playwright 端到端回归测试。
+- **商店同步与向后兼容**：本版本与 Chrome Web Store、Microsoft Edge Add-ons 及 Mozilla AMO 公开商店同步发布，保持兼容 `Solen >= 0.7.1`（桌面端下载与文档见 `https://solenapp.org/`）。
+
 ## [1.0.4] - 2026-12-25
 
 ### Firefox Add-ons 公开商店正式同步与 Safari 资源包支持
