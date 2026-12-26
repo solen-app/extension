@@ -2028,7 +2028,11 @@ if (api?.webRequest?.onBeforeRequest && api?.webRequest?.onHeadersReceived) {
       try {
         api.webRequest.onErrorOccurred.addListener(
           (details) => {
-            if (details?.requestId) {
+            if (
+              details?.requestId &&
+              details.error !== "net::ERR_ABORTED" &&
+              details.error !== "NS_BINDING_ABORTED"
+            ) {
               requests.clearRedirectTarget(details.requestId);
             }
           },
@@ -2084,8 +2088,10 @@ if (api.tabs) {
     void maybeClearSessionOverlayOverrides(tabId);
   });
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status === "loading" || changeInfo.url) {
+    if (changeInfo.url && changeInfo.url !== "about:blank") {
       requests.invalidateTabRedirects(tabId);
+    }
+    if (changeInfo.status === "loading" || changeInfo.url) {
       const url = changeInfo.url || tab.url;
       // 新标签的初始空白页可能先于目标地址加载。
       if (url && url !== "about:blank") pendingOpeners.delete(tabId);

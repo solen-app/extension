@@ -573,6 +573,26 @@ assert.equal(resolveRedirectUrl("https://zed.dev/api/a", "javascript:alert(1)"),
   ambiguous.observe({{ requestId: "a3", method: "GET", url: u1, tabId: 3, type: "main_frame", statusCode: 200 }}, 1040);
   assert.equal(ambiguous.match({{ id: 106, url: u0, finalUrl: u1 }}, 1050), null);
   assert.equal(ambiguous.match({{ id: 107, url: u1 }}, 1050), null);
+  // 同批第二个 main_frame 随后到达（哪怕再 302 到独立签名地址）也必须同样命中歧义并 fail-closed
+  const u2b = "https://cdn.example.test/signed-b.zip";
+  const ambHandoff2 = ambiguous.observe(
+    {{ requestId: "a4", method: "GET", url: u1, tabId: 3, type: "main_frame" }},
+    1055,
+    () => ({{ altBypass: true, id: ++ambIdentify }}),
+  );
+  assert.equal(ambHandoff2, null);
+  assert.equal(ambIdentify, 0);
+  ambiguous.observe(
+    {{ requestId: "a4", method: "GET", url: u1, tabId: 3, type: "main_frame", statusCode: 302, redirectUrl: u2b }},
+    1060,
+  );
+  ambiguous.observe({{ requestId: "a4", method: "GET", url: u2b, tabId: 3, type: "main_frame" }}, 1065);
+  ambiguous.observe(
+    {{ requestId: "a4", method: "GET", url: u2b, tabId: 3, type: "main_frame", statusCode: 200 }},
+    1070,
+  );
+  assert.equal(ambiguous.match({{ id: 112, url: u2b }}, 1080), null);
+  assert.equal(ambiguous.match({{ id: 113, url: u0, finalUrl: u2b }}, 1080), null);
 }}
 
 // 5) 原 requestId 被并发抢占后继续收到下一跳时，双向 fail-closed 绝不洗白 POST/排除站点/HTTPS 降级

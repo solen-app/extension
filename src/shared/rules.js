@@ -225,11 +225,8 @@ export class DownloadRequests {
         predecessor.redirectAt = 0;
         predecessor.transferredTo = requestId;
       } else if (matched.length > 1) {
+        // 保留冲突前驱在短窗口内的 redirectUrl，使同批后续到达的 main_frame 同样命中歧义并 fail-closed。
         ambiguousPredecessor = true;
-        for (const candidate of matched) {
-          candidate.redirectUrl = "";
-          candidate.redirectAt = 0;
-        }
       }
     }
     const base = prior ?? predecessor;
