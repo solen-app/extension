@@ -348,7 +348,16 @@ export class DownloadRequests {
     for (const request of this.byId.values()) {
       if (request.transferredTo && !request.responded) continue;
       if (request.downloadId !== undefined && request.downloadId !== item.id) continue;
-      if (request.initial === item.url && (request.sawRedirect || !request.responded)) {
+      if (stripUrlHash(request.initial) !== itemPageUrl) continue;
+      if (request.started > itemStart) {
+        if (!request.get) return null;
+        continue;
+      }
+      const isSelfLandingDocument =
+        request.responded &&
+        (request.type === "main_frame" || request.type === "sub_frame") &&
+        stripUrlHash(request.url) === itemPageUrl;
+      if (!isSelfLandingDocument && (request.sawRedirect || !request.responded)) {
         return null;
       }
     }
@@ -368,7 +377,7 @@ export class DownloadRequests {
     if (!finalMatch) return undefined;
 
     const storeKey = finalMatch.cookieStoreId ?? "";
-    let hasClientRedirectPage = false;
+    let matchedPageReq = null;
     for (const pageReq of this.byId.values()) {
       if (!pageReq.responded) continue;
       if (pageReq.type !== "main_frame" && pageReq.type !== "sub_frame") continue;
@@ -376,10 +385,12 @@ export class DownloadRequests {
       if ((pageReq.cookieStoreId ?? "") !== storeKey) continue;
       if (pageReq.started > finalMatch.started) continue;
       if (stripUrlHash(pageReq.url) === itemPageUrl) {
-        hasClientRedirectPage = true;
-        break;
+        if (!matchedPageReq || pageReq.started >= matchedPageReq.started) {
+          matchedPageReq = pageReq;
+        }
       }
     }
+    let hasClientRedirectPage = Boolean(matchedPageReq);
     if (!hasClientRedirectPage && typeof resolveTabPageUrl === "function") {
       const activePageUrl = stripUrlHash(resolveTabPageUrl(finalMatch.tabId));
       const initOrigin = extractHttpOrigin(finalMatch.initiator);
@@ -387,7 +398,9 @@ export class DownloadRequests {
         hasClientRedirectPage = true;
       }
     }
-    return hasClientRedirectPage ? finalMatch : null;
+    if (!hasClientRedirectPage) return null;
+    finalMatch.clientRedirectFrom = matchedPageReq;
+    return finalMatch;
   }
 
   match(item, now = Date.now(), resolveTabPageUrl = null) {

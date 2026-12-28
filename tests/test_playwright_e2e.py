@@ -155,6 +155,9 @@ REDIRECT_DOWNLOAD_HTML = """<!doctype html>
       rel="noopener"
     >OBS Welcome Download</a>
     <a id="link-meta-refresh" href="/meta-refresh-download" target="_blank">Meta Refresh Download</a>
+    <button id="btn-meta-refresh" type="button" onclick="window.open('/meta-refresh-download', '_blank')">
+      Button Meta Refresh
+    </button>
     <div id="forwardForm"></div>
     <form id="form-post-export" method="POST" action="/api/post-export">
       <button id="btn-post-export" type="submit">POST Export</button>
@@ -322,7 +325,8 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Disposition", f"attachment; filename={filename}")
-            self.send_header("Cache-Control", "public, max-age=3600")
+            cache_ctrl = "no-store" if filename == "OBS-Studio.dmg" else "public, max-age=3600"
+            self.send_header("Cache-Control", cache_ctrl)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1788,7 +1792,18 @@ def test_chromium_cross_origin_anchor_download_redirect_takeover(
         assert meta_req.get("mode") == "auto"
         assert meta_req.get("url") == f"http://127.0.0.1:{media_servers.cross_port}/final/OBS-Studio.dmg"
 
-        # 5. 对照组：POST -> 303 跨源 -> 302 -> 200（即使重定向后变成 GET）绝不能接管
+        # 5. Option/Alt 临时放行：客户端重定向（OBS 欢迎页与按钮打开 <meta refresh>）按住 Alt 点击均必须放行给浏览器
+        for selector in ("#link-obs-welcome", "#btn-meta-refresh"):
+            harness.clear_host_log()
+            page.bring_to_front()
+            before_obs = media_servers.counter.get("/final/OBS-Studio.dmg")
+            page.click(selector, modifiers=["Alt"])
+            media_servers.wait_path_hits("/final/OBS-Studio.dmg", before_obs + 1, timeout_sec=6.0)
+            time.sleep(0.8)
+            alt_downloads = [m for m in harness.read_host_requests() if m.get("type") == "download"]
+            assert alt_downloads == [], f"{selector} 按住 Alt 时不应被接管，但收到: {alt_downloads}"
+
+        # 6. 对照组：POST -> 303 跨源 -> 302 -> 200（即使重定向后变成 GET）绝不能接管
         harness.clear_host_log()
         page.bring_to_front()
         before_final = media_servers.counter.get("/final/Zed-aarch64.dmg")

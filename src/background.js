@@ -147,6 +147,8 @@ const tabMedia = new Map();
 
 /** @type {Map<number, Promise<SourceDocument | null>>} 空白窗口的首次导航与打开关系可以乱序到达。 */
 const pendingOpeners = new Map();
+/** @type {Map<number, Promise<SourceDocument | null>>} 新标签页与打开者的短期关联，供跨页客户端重定向继承精确 URL 的 Option/Alt 放行。 */
+const tabOpeners = new Map();
 
 /** @type {Map<number, ReturnType<typeof setTimeout>>} 按 tabId 防抖推送媒体更新给视频悬浮条 */
 const overlayPushTimers = new Map();
@@ -888,25 +890,34 @@ async function downloadSource(details, now) {
   const { tabId, requestId, type, url } = details;
   if (tabId < 0) return null;
   const opener = type === "main_frame" && pendingOpeners.get(tabId);
+  const inheritedOpener = opener || (type === "main_frame" && tabOpeners.get(tabId));
   const document = opener ? tabMedia.get(tabId)?.document : getTabMediaBucket(tabId).document;
+  const initiator = details.initiator || details.originUrl;
+  const site = extractHttpHost(initiator) && new URL(initiator).origin;
   let origin = Promise.resolve(document);
+  let openerOrigin = Promise.resolve(null);
   if (opener) {
     pendingOpeners.delete(tabId);
-    const initiator = details.initiator || details.originUrl;
-    const site = extractHttpHost(initiator) && new URL(initiator).origin;
-    origin = opener.then((parent) => site && parent?.origin === site ? parent : document);
+    origin = opener.then((parent) => (site && parent?.origin === site ? parent : document));
+  }
+  if (inheritedOpener) {
+    openerOrigin = inheritedOpener.then((parent) => (site && parent?.origin === site ? parent : null));
   }
 
   // 先按请求到达顺序登记，再等待窗口来源。较晚的请求不能抢先或重复消费同一次点击。
   const claims = new Map();
   for (const [id, targets] of altBypassByTab) {
-    if (!opener && id !== tabId) continue;
+    const isSameTab = id === tabId;
+    const allowExactFromOpener = !opener && !isSameTab && Boolean(inheritedOpener);
+    if (!opener && !isSameTab && !allowExactFromOpener) continue;
     const exact = targets.get(url);
-    const button = targets.get("");
-    const key = exact && (!button || exact.until >= button.until) ? url : "";
+    const button = allowExactFromOpener ? null : targets.get("");
+    const key = exact && (!button || exact.until >= button.until) ? url : button ? "" : null;
+    if (key === null) continue;
     const click = targets.get(key);
     if (!click || now >= click.until) continue;
-    click.owner = Promise.all([click.owner, origin]).then(([owner, source]) => {
+    const ownerSource = allowExactFromOpener ? openerOrigin : origin;
+    click.owner = Promise.all([click.owner, ownerSource]).then(([owner, source]) => {
       if (owner !== null || source?.tabId !== id) return owner;
       if (targets.get(key) === click) targets.delete(key);
       return requestId;
@@ -915,7 +926,14 @@ async function downloadSource(details, now) {
   }
   const source = await origin;
   if (!source) return null;
-  return { source, altBypass: (await claims.get(source.tabId)) === requestId };
+  let altBypass = (await claims.get(source.tabId)) === requestId;
+  if (!altBypass && !opener && inheritedOpener) {
+    const parent = await openerOrigin;
+    if (parent && claims.has(parent.tabId)) {
+      altBypass = (await claims.get(parent.tabId)) === requestId;
+    }
+  }
+  return { source, altBypass };
 }
 
 function sanitizeMediaItemForUi(item) {
@@ -1588,7 +1606,15 @@ async function evaluateAndTakeoverDownload(item) {
   }
   markDownloadHandled(item.id);
   const origin = await request.origin;
-  if (!origin || origin.altBypass || requests.candidate(item, Date.now(), getTabPageUrl) !== request) return;
+  const pageOrigin = request.clientRedirectFrom ? await request.clientRedirectFrom.origin : null;
+  if (
+    !origin ||
+    origin.altBypass ||
+    pageOrigin?.altBypass ||
+    requests.candidate(item, Date.now(), getTabPageUrl) !== request
+  ) {
+    return;
+  }
   const { tabId, url: downloadUrl, hosts } = request;
   const { source } = origin;
   const handoff = { tabId, source };
@@ -1612,15 +1638,28 @@ async function evaluateAndTakeoverDownload(item) {
     // 站点规则需要知道来源，但不能用当前标签页重建被浏览器隐藏的 Referer。
     const referrer = item.referrer || "";
     const sourceOrigin = source.origin;
-    const downgradedInChain = Boolean(request.sawHttps) && /^http:\/\//i.test(downloadUrl);
+    const downgradedInChain =
+      (Boolean(request.sawHttps) || Boolean(request.clientRedirectFrom?.sawHttps)) &&
+      /^http:\/\//i.test(downloadUrl);
     if (
       downgradedInChain ||
-      hasAnyHttpsDowngrade(downloadUrl, ctx.pageUrl, referrer, sourceOrigin, request.initial, item.url)
+      hasAnyHttpsDowngrade(
+        downloadUrl,
+        ctx.pageUrl,
+        referrer,
+        sourceOrigin,
+        request.initial,
+        item.url,
+        request.clientRedirectFrom?.initial,
+      )
     ) {
       return;
     }
 
     const effectiveHosts = new Set(hosts);
+    for (const h of request.clientRedirectFrom?.hosts ?? []) {
+      effectiveHosts.add(h);
+    }
     const itemHost = extractHttpHost(item.url);
     if (itemHost) effectiveHosts.add(itemHost);
 
@@ -1638,14 +1677,17 @@ async function evaluateAndTakeoverDownload(item) {
     if (!verdict.takeover) return;
 
     // 下载通知可能先于同址 POST。握手、读取 Cookie 和暂停期间到达的新请求会使原匹配失效。
-    const webInitiators = [request.initiator, sourceOrigin, ctx.pageUrl].filter(
-      (u) => u === "null" || Boolean(extractHttpHost(u)),
-    );
-    const takeoverSources =
-      webInitiators.length > 0 ? webInitiators : [request.initial].filter(Boolean);
+    const takeoverSources = [
+      request.initiator,
+      item.url,
+      request.initial,
+      request.clientRedirectFrom?.initial,
+      sourceOrigin,
+      ctx.pageUrl,
+    ].filter((u) => u === "null" || Boolean(extractHttpHost(u)));
     const headers = await collectHeaders(downloadUrl, referrer, store, ctx.incognito, {
       extraSourceUrls: takeoverSources,
-      requestKind: "navigation",
+      requestKind: request.type === "sub_frame" ? "subresource" : "navigation",
     });
     if (requests.candidate(item, Date.now(), getTabPageUrl) !== request) return;
 
@@ -2080,11 +2122,16 @@ if (api.tabs) {
       ? promisify(api.tabs.get.bind(api.tabs), id).then(parent, () => null)
       : Promise.resolve(parent(tab));
     pendingOpeners.set(id, opener);
+    tabOpeners.set(id, opener);
     // Firefox 可能先关闭临时标签，再送达下载请求。
-    setTimeout(() => pendingOpeners.delete(id), METHOD_CACHE_TTL_MS);
+    setTimeout(() => {
+      pendingOpeners.delete(id);
+      if (tabOpeners.get(id) === opener) tabOpeners.delete(id);
+    }, METHOD_CACHE_TTL_MS);
   });
   api.tabs.onRemoved.addListener((tabId) => {
     requests.invalidateTabRedirects(tabId);
+    tabOpeners.delete(tabId);
     tabMedia.delete(tabId);
     altBypassByTab.delete(tabId);
     tabLastFeedback.delete(tabId);

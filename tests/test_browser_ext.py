@@ -984,6 +984,110 @@ assert.equal(resolveRedirectUrl("https://zed.dev/api/a", "javascript:alert(1)"),
     crossStore.match({{ id: 306, url: welcomeUrl, finalUrl: cdnUrl, startTime: new Date(1090).toISOString() }}, 1090),
     null,
   );
+
+  // 带 #fragment 的同址服务端 3xx 绝不能绕过服务端重定向守卫落入客户端重定向
+  const hashGuard = new DownloadRequests();
+  const basePage = "https://site.example.test/page";
+  const cdnHash = "https://cdn.example.test/file.dmg";
+  hashGuard.observe(
+    {{ requestId: "hg-p", method: "GET", url: basePage, tabId: 40, type: "main_frame", timeStamp: 100 }},
+    100,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-p", method: "GET", url: basePage, tabId: 40, type: "main_frame", statusCode: 200 }},
+    110,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-r1", method: "POST", url: basePage, tabId: 40, type: "other", timeStamp: 200 }},
+    200,
+  );
+  hashGuard.observe(
+    {{
+      requestId: "hg-r1",
+      method: "POST",
+      url: basePage,
+      tabId: 40,
+      type: "other",
+      statusCode: 303,
+      redirectUrl: cdnHash,
+    }},
+    210,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-r2", method: "GET", url: cdnHash, tabId: 40, type: "main_frame", timeStamp: 220 }},
+    220,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-r2", method: "GET", url: cdnHash, tabId: 40, type: "main_frame", statusCode: 200 }},
+    240,
+  );
+  assert.equal(
+    hashGuard.match(
+      {{ id: 307, url: basePage + "#dl", finalUrl: cdnHash, startTime: new Date(250).toISOString() }},
+      250,
+    ),
+    null,
+  );
+
+  // 同路径 PRG 自重定向欢迎页（POST /welcome -> 302 /welcome -> 200 HTML）不被误杀，
+  // 且保留前驱 origin 与 hosts，快速连点的新在途 GET 不误杀首单二次复核
+  const selfPrg = new DownloadRequests();
+  const prgUrl = "https://excluded.example.test/welcome";
+  const partnerCdn = "https://cdn.partner.test/app.dmg";
+  selfPrg.observe(
+    {{ requestId: "prg-p1", method: "POST", url: prgUrl, tabId: 41, type: "main_frame", timeStamp: 1000 }},
+    1000,
+    () => ({{ altBypass: true }}),
+  );
+  selfPrg.observe(
+    {{
+      requestId: "prg-p1",
+      method: "POST",
+      url: prgUrl,
+      tabId: 41,
+      type: "main_frame",
+      statusCode: 302,
+      redirectUrl: prgUrl,
+    }},
+    1020,
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-p1", method: "GET", url: prgUrl, tabId: 41, type: "main_frame", timeStamp: 1030 }},
+    1030,
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-p1", method: "GET", url: prgUrl, tabId: 41, type: "main_frame", statusCode: 200 }},
+    1050,
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-d1", method: "GET", url: partnerCdn, tabId: 41, type: "main_frame", timeStamp: 1100 }},
+    1100,
+    () => ({{ altBypass: false }}),
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-d1", method: "GET", url: partnerCdn, tabId: 41, type: "main_frame", statusCode: 200 }},
+    1120,
+  );
+  const prgMatch = selfPrg.match(
+    {{ id: 308, url: prgUrl, finalUrl: partnerCdn, startTime: new Date(1130).toISOString() }},
+    1130,
+  );
+  assert.ok(prgMatch);
+  assert.equal(prgMatch.requestId, "prg-d1");
+  assert.equal(prgMatch.clientRedirectFrom.origin.altBypass, true);
+  assert.equal(prgMatch.clientRedirectFrom.hosts.has("excluded.example.test"), true);
+  // 快速第 2 次点击打开的新在途 GET 页面请求不得破坏首单重验
+  selfPrg.observe(
+    {{ requestId: "prg-p2", method: "GET", url: prgUrl, tabId: 42, type: "main_frame", timeStamp: 1200 }},
+    1200,
+  );
+  assert.equal(
+    selfPrg.candidate(
+      {{ id: 308, url: prgUrl, finalUrl: partnerCdn, startTime: new Date(1130).toISOString() }},
+      1210,
+    ),
+    prgMatch,
+  );
 }}
 
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store
