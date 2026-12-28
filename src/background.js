@@ -157,8 +157,12 @@ const handledDownloads = new Set();
 // Firefox 的下载创建、文件名确定与响应头通知没有固定顺序。仅保留仍在下载、尚未交接的条目。
 const pendingDownloads = new Map();
 
+function getTabPageUrl(tabId) {
+  return tabMedia.get(tabId)?.pageUrl || "";
+}
+
 function matchDownload(item, requestId) {
-  const request = requests.candidate(item);
+  const request = requests.candidate(item, Date.now(), getTabPageUrl);
   if (request === null || (requestId !== undefined && request?.requestId !== requestId)) {
     pendingDownloads.delete(item.id);
     return;
@@ -1578,13 +1582,13 @@ function markDownloadHandled(id) {
 }
 
 async function evaluateAndTakeoverDownload(item) {
-  const request = requests.match(item);
+  const request = requests.match(item, Date.now(), getTabPageUrl);
   if (!request || item.state !== "in_progress" || item.paused || handledDownloads.has(item.id)) {
     return;
   }
   markDownloadHandled(item.id);
   const origin = await request.origin;
-  if (!origin || origin.altBypass || requests.candidate(item) !== request) return;
+  if (!origin || origin.altBypass || requests.candidate(item, Date.now(), getTabPageUrl) !== request) return;
   const { tabId, url: downloadUrl, hosts } = request;
   const { source } = origin;
   const handoff = { tabId, source };
@@ -1616,13 +1620,17 @@ async function evaluateAndTakeoverDownload(item) {
       return;
     }
 
+    const effectiveHosts = new Set(hosts);
+    const itemHost = extractHttpHost(item.url);
+    if (itemHost) effectiveHosts.add(itemHost);
+
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
       referrer: referrer || sourceOrigin || ctx.pageUrl,
       filename,
       fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : request.sizeBytes,
       method: "GET",
-      hosts,
+      hosts: effectiveHosts,
       appRunning: Boolean(host.appRunning && host.compatible !== false),
       rules: host.rules,
     });
@@ -1639,7 +1647,7 @@ async function evaluateAndTakeoverDownload(item) {
       extraSourceUrls: takeoverSources,
       requestKind: "navigation",
     });
-    if (requests.candidate(item) !== request) return;
+    if (requests.candidate(item, Date.now(), getTabPageUrl) !== request) return;
 
     // Chromium 在 suggest 前不会完成下载。Firefox 不提供此事件，先暂停，拒绝或通信失败时恢复。
     const pause = !api.downloads.onDeterminingFilename;
@@ -1654,7 +1662,7 @@ async function evaluateAndTakeoverDownload(item) {
       }
     }
     try {
-      if (pause && requests.candidate(item) !== request) return;
+      if (pause && requests.candidate(item, Date.now(), getTabPageUrl) !== request) return;
       failure = unknownHandoff();
       const reply = await sendSingleDownload({
         mode: "auto",

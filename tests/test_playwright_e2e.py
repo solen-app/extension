@@ -146,6 +146,16 @@ REDIRECT_DOWNLOAD_HTML = """<!doctype html>
   </head>
   <body>
     <button id="btn-js-anchor-download" type="button">Download DMG</button>
+    <a id="link-direct-download" href="http://127.0.0.1:{cross_port}/final/Zed-aarch64.dmg">Direct DMG</a>
+    <a id="link-cached-301" href="/api/cached-301/Zed-aarch64.dmg">Cached 301 DMG</a>
+    <a
+      id="link-obs-welcome"
+      href="http://127.0.0.1:{cross_port}/final/OBS-Studio.dmg"
+      target="_blank"
+      rel="noopener"
+    >OBS Welcome Download</a>
+    <a id="link-meta-refresh" href="/meta-refresh-download" target="_blank">Meta Refresh Download</a>
+    <div id="forwardForm"></div>
     <form id="form-post-export" method="POST" action="/api/post-export">
       <button id="btn-post-export" type="submit">POST Export</button>
     </form>
@@ -157,6 +167,22 @@ REDIRECT_DOWNLOAD_HTML = """<!doctype html>
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+      });
+      document.getElementById("link-obs-welcome").addEventListener("click", (event) => {
+        event.preventDefault();
+        const form = document.createElement("form");
+        form.action = "/welcome-redirect";
+        form.method = "POST";
+        form.target = "_blank";
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = "forwardLink";
+        input.value = event.currentTarget.getAttribute("href");
+        form.appendChild(input);
+        const box = document.getElementById("forwardForm");
+        box.innerHTML = "";
+        box.appendChild(form);
+        form.submit();
       });
     </script>
   </body>
@@ -242,12 +268,43 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/redirect-download.html":
-            body = REDIRECT_DOWNLOAD_HTML.encode("utf-8")
+            body = REDIRECT_DOWNLOAD_HTML.replace("{cross_port}", str(self.cross_port)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path == "/welcome":
+            cdn = f"http://127.0.0.1:{self.cross_port}/final/OBS-Studio.dmg"
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'><title>Welcome</title></head>"
+                f"<body><p>Downloading...</p><script>window.location.href = {json.dumps(cdn)};</script></body></html>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/meta-refresh-download":
+            cdn = f"http://127.0.0.1:{self.cross_port}/final/OBS-Studio.dmg"
+            body = (
+                "<!doctype html><html><head>"
+                f"<meta http-equiv='refresh' content='0;url={cdn}'>"
+                "</head><body>Redirecting...</body></html>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/cached-301/Zed-aarch64.dmg":
+            self.send_response(301)
+            self.send_header("Location", f"http://127.0.0.1:{self.cross_port}/final/Zed-aarch64.dmg")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
             return
         if path == "/api/releases/stable/1.33.0/Zed-aarch64.dmg":
             self.send_response(307)
@@ -259,11 +316,13 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/final/Zed-aarch64.dmg")
             self.end_headers()
             return
-        if path == "/final/Zed-aarch64.dmg":
+        if path in {"/final/Zed-aarch64.dmg", "/final/OBS-Studio.dmg"}:
+            filename = path.rsplit("/", 1)[-1]
             body = b"\x00" * 2_500_000
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", "attachment; filename=Zed-aarch64.dmg")
+            self.send_header("Content-Disposition", f"attachment; filename={filename}")
+            self.send_header("Cache-Control", "public, max-age=3600")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -294,6 +353,11 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/post-export":
             self.send_response(303)
             self.send_header("Location", f"http://127.0.0.1:{self.cross_port}/step2/Zed-aarch64.dmg")
+            self.end_headers()
+            return
+        if path == "/welcome-redirect":
+            self.send_response(302)
+            self.send_header("Location", "/welcome")
             self.end_headers()
             return
         self.send_response(404)
@@ -1686,17 +1750,47 @@ def test_chromium_cross_origin_anchor_download_redirect_takeover(
         cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
         page.goto(f"{media_servers.origin_base}/redirect-download.html", wait_until="domcontentloaded")
 
-        # 1. 同源 <a download> 经跨源 307 -> 302 -> 200，必须自动接管并将最终地址交给 Solen
-        harness.clear_host_log()
-        page.click("#btn-js-anchor-download")
-        dl_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
-        assert dl_req.get("mode") == "auto"
-        assert dl_req.get("method") == "GET"
-        assert dl_req.get("url") == f"http://127.0.0.1:{media_servers.cross_port}/final/Zed-aarch64.dmg"
-        assert dl_req.get("filename") == "Zed-aarch64.dmg"
+        # 1. 同源 <a download> 经跨源 307 -> 302 -> 200 连续点击 3 次，每次均必须自动接管
+        for attempt in range(3):
+            harness.clear_host_log()
+            page.click("#btn-js-anchor-download")
+            dl_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+            assert dl_req.get("mode") == "auto", f"第 {attempt + 1} 次跨源重定向接管失败"
+            assert dl_req.get("method") == "GET"
+            assert dl_req.get("url") == f"http://127.0.0.1:{media_servers.cross_port}/final/Zed-aarch64.dmg"
+            assert dl_req.get("filename") == "Zed-aarch64.dmg"
 
-        # 2. 对照组：POST -> 303 跨源 -> 302 -> 200（即使重定向后变成 GET）绝不能接管
+        # 2. 同一直链与带缓存 301 重定向连续点击多次，均必须稳定接管（不落回浏览器下载）
+        for selector in ("#link-direct-download", "#link-cached-301"):
+            for attempt in range(2):
+                harness.clear_host_log()
+                page.click(selector)
+                dl_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+                assert dl_req.get("mode") == "auto", f"{selector} 第 {attempt + 1} 次点击接管失败"
+                assert dl_req.get("url") == f"http://127.0.0.1:{media_servers.cross_port}/final/Zed-aarch64.dmg"
+
+        # 3. OBS 同款 POST /welcome-redirect -> 302 /welcome (200 HTML) -> window.location.href 连续点击 2 次均接管
+        for attempt in range(2):
+            harness.clear_host_log()
+            page.bring_to_front()
+            page.click("#link-obs-welcome")
+            obs_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+            assert obs_req.get("mode") == "auto", f"欢迎页客户端重定向第 {attempt + 1} 次接管失败"
+            assert obs_req.get("method") == "GET"
+            assert obs_req.get("url") == f"http://127.0.0.1:{media_servers.cross_port}/final/OBS-Studio.dmg"
+            assert obs_req.get("filename") == "OBS-Studio.dmg"
+
+        # 4. <meta http-equiv="refresh"> 客户端重定向同样自动接管
         harness.clear_host_log()
+        page.bring_to_front()
+        page.click("#link-meta-refresh")
+        meta_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+        assert meta_req.get("mode") == "auto"
+        assert meta_req.get("url") == f"http://127.0.0.1:{media_servers.cross_port}/final/OBS-Studio.dmg"
+
+        # 5. 对照组：POST -> 303 跨源 -> 302 -> 200（即使重定向后变成 GET）绝不能接管
+        harness.clear_host_log()
+        page.bring_to_front()
         before_final = media_servers.counter.get("/final/Zed-aarch64.dmg")
         page.click("#btn-post-export")
         media_servers.wait_path_hits("/final/Zed-aarch64.dmg", before_final + 1, timeout_sec=6.0)
