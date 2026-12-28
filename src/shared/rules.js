@@ -120,6 +120,18 @@ const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const REDIRECT_HANDOFF_TTL_MS = 3_000;
 
 /**
+ * 去除 URL 末尾 fragment（`#...`），用于文档页地址与 DownloadItem.url 对齐比较。
+ * @param {string | null | undefined} rawUrl
+ * @returns {string}
+ */
+function stripUrlHash(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  const hashIdx = s.indexOf("#");
+  return hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+}
+
+/**
  * 提取 http(s) URL 的规范化 origin，非法或非 http(s) 返回空串。
  * @param {string} rawUrl
  * @returns {string}
@@ -241,6 +253,7 @@ export class DownloadRequests {
       : isOpaqueWebOrigin
         ? "null"
         : "";
+    const sawRedirect = Boolean(base?.sawRedirect) || REDIRECT_STATUS_CODES.has(statusCode);
     const nextRedirectUrl =
       !ambiguousPredecessor && !transferredConflict && REDIRECT_STATUS_CODES.has(statusCode)
         ? resolveRedirectUrl(url, redirectUrl)
@@ -259,6 +272,7 @@ export class DownloadRequests {
       cookieStoreId: base ? base.cookieStoreId : cookieStoreId,
       initial: base?.initial ?? url,
       sawHttps: Boolean(base?.sawHttps) || isHttps,
+      sawRedirect,
       started: base ? base.started : Math.floor(timeStamp),
       sizeBytes,
       url,
@@ -299,27 +313,98 @@ export class DownloadRequests {
   }
 
   // undefined 表示尚未观察到请求，null 表示已排除交接。歧义和非 GET 不可在记录过期后重新匹配。
-  candidate(item, now = Date.now()) {
+  candidate(item, now = Date.now(), resolveTabPageUrl = null) {
     this.prune(now);
     if (item.method && item.method !== "GET") return null;
+    const itemStart = Date.parse(item.startTime);
     let match;
     for (const request of this.byId.values()) {
       if (request.transferredTo && !request.responded) continue;
+      if (request.downloadId !== undefined && request.downloadId !== item.id) continue;
       if (item.finalUrl) {
         if (request.initial !== item.url || request.url !== item.finalUrl) continue;
       } else if (request.initial !== item.url && request.url !== item.url) {
         continue;
       }
-      if (request.started > Date.parse(item.startTime)) return null;
+      if (request.started > itemStart) {
+        if (!request.get) return null;
+        continue;
+      }
       if (match || !request.get || request.tabId < 0) return null;
-      if (request.downloadId !== undefined && request.downloadId !== item.id) return null;
       match = request;
     }
-    return match;
+    if (match || !item.finalUrl || item.url === item.finalUrl) {
+      return match;
+    }
+
+    // Chromium 对页面通过 window.location.href / <meta http-equiv="refresh"> 发起的客户端跳转下载，
+    // 会将前驱文档页 URL 写入 DownloadItem.url、实际下载最终地址写入 DownloadItem.finalUrl；
+    // 两者在 webRequest 中属于独立请求。仅在不存在同起点服务端 3xx 前驱、finalUrl 唯一无歧义且全链路 GET，
+    // 并验证 item.url 确实为同一标签页同 Cookie Store 的已响应文档页（或同源活跃文档）时才衔接。
+    const itemPageUrl = stripUrlHash(item.url);
+    const itemPageOrigin = extractHttpOrigin(itemPageUrl);
+    if (!itemPageOrigin) return undefined;
+
+    for (const request of this.byId.values()) {
+      if (request.transferredTo && !request.responded) continue;
+      if (request.downloadId !== undefined && request.downloadId !== item.id) continue;
+      if (stripUrlHash(request.initial) !== itemPageUrl) continue;
+      if (request.started > itemStart) {
+        if (!request.get) return null;
+        continue;
+      }
+      const isSelfLandingDocument =
+        request.responded &&
+        (request.type === "main_frame" || request.type === "sub_frame") &&
+        stripUrlHash(request.url) === itemPageUrl;
+      if (!isSelfLandingDocument && (request.sawRedirect || !request.responded)) {
+        return null;
+      }
+    }
+
+    let finalMatch;
+    for (const request of this.byId.values()) {
+      if (request.transferredTo && !request.responded) continue;
+      if (request.downloadId !== undefined && request.downloadId !== item.id) continue;
+      if (request.url !== item.finalUrl) continue;
+      if (request.started > itemStart) {
+        if (!request.get) return null;
+        continue;
+      }
+      if (finalMatch || !request.get || request.tabId < 0) return null;
+      finalMatch = request;
+    }
+    if (!finalMatch) return undefined;
+
+    const storeKey = finalMatch.cookieStoreId ?? "";
+    let matchedPageReq = null;
+    for (const pageReq of this.byId.values()) {
+      if (!pageReq.responded) continue;
+      if (pageReq.type !== "main_frame" && pageReq.type !== "sub_frame") continue;
+      if (pageReq.tabId !== finalMatch.tabId) continue;
+      if ((pageReq.cookieStoreId ?? "") !== storeKey) continue;
+      if (pageReq.started > finalMatch.started) continue;
+      if (stripUrlHash(pageReq.url) === itemPageUrl) {
+        if (!matchedPageReq || pageReq.started >= matchedPageReq.started) {
+          matchedPageReq = pageReq;
+        }
+      }
+    }
+    let hasClientRedirectPage = Boolean(matchedPageReq);
+    if (!hasClientRedirectPage && typeof resolveTabPageUrl === "function") {
+      const activePageUrl = stripUrlHash(resolveTabPageUrl(finalMatch.tabId));
+      const initOrigin = extractHttpOrigin(finalMatch.initiator);
+      if (activePageUrl === itemPageUrl && (!finalMatch.initiator || initOrigin === itemPageOrigin)) {
+        hasClientRedirectPage = true;
+      }
+    }
+    if (!hasClientRedirectPage) return null;
+    finalMatch.clientRedirectFrom = matchedPageReq;
+    return finalMatch;
   }
 
-  match(item, now = Date.now()) {
-    const request = this.candidate(item, now);
+  match(item, now = Date.now(), resolveTabPageUrl = null) {
+    const request = this.candidate(item, now, resolveTabPageUrl);
     if (!request?.responded) return null;
     request.downloadId = item.id;
     return request;

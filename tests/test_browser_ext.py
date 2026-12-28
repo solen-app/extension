@@ -685,6 +685,411 @@ assert.equal(resolveRedirectUrl("https://zed.dev/api/a", "javascript:alert(1)"),
   }}
 }}
 
+// 7) 同一 URL 30 秒内连续多次点击稳定匹配，且单次请求不重复消费、并发 GET 不误杀在途交接、晚到 POST fail-closed
+{{
+  const repeat = new DownloadRequests();
+  const dlUrl = "https://cdn.example.test/releases/App-1.0.dmg";
+
+  // 第 1 次点击（Alt 放行）
+  repeat.observe(
+    {{ requestId: "rep1", method: "GET", url: dlUrl, tabId: 4, type: "main_frame", timeStamp: 1000 }},
+    1000,
+    () => ({{ altBypass: true }}),
+  );
+  repeat.observe(
+    {{ requestId: "rep1", method: "GET", url: dlUrl, tabId: 4, type: "main_frame", statusCode: 200 }},
+    1020,
+  );
+  const m1 = repeat.match({{ id: 201, url: dlUrl, finalUrl: dlUrl, startTime: new Date(1030).toISOString() }}, 1030);
+  assert.ok(m1);
+  assert.equal(m1.requestId, "rep1");
+  assert.equal(m1.origin.altBypass, true);
+  // 无新请求时绝不被第二个 DownloadItem 重复消费
+  assert.equal(
+    repeat.match({{ id: 202, url: dlUrl, finalUrl: dlUrl, startTime: new Date(1040).toISOString() }}, 1040),
+    null,
+  );
+
+  // 2 秒后第 2 次正常点击同一链接：必须跳过已归属 id=201 的 rep1，命中崭新 rep2
+  repeat.observe(
+    {{ requestId: "rep2", method: "GET", url: dlUrl, tabId: 4, type: "main_frame", timeStamp: 3000 }},
+    3000,
+    () => ({{ altBypass: false }}),
+  );
+  repeat.observe(
+    {{ requestId: "rep2", method: "GET", url: dlUrl, tabId: 4, type: "main_frame", statusCode: 200 }},
+    3020,
+  );
+  // 快速连点：rep3（GET，较晚发起）在 item 203 异步核验期间进入缓存，不得杀死已匹配的 rep2
+  const m2 = repeat.match({{ id: 203, url: dlUrl, finalUrl: dlUrl, startTime: new Date(3030).toISOString() }}, 3030);
+  assert.ok(m2);
+  assert.equal(m2.requestId, "rep2");
+  assert.equal(m2.origin.altBypass, false);
+
+  repeat.observe(
+    {{ requestId: "rep3", method: "GET", url: dlUrl, tabId: 4, type: "main_frame", timeStamp: 3080 }},
+    3080,
+    () => ({{ altBypass: false }}),
+  );
+  repeat.observe(
+    {{ requestId: "rep3", method: "GET", url: dlUrl, tabId: 4, type: "main_frame", statusCode: 200 }},
+    3100,
+  );
+  assert.equal(
+    repeat.candidate({{ id: 203, url: dlUrl, finalUrl: dlUrl, startTime: new Date(3030).toISOString() }}, 3110),
+    m2,
+  );
+  const m3 = repeat.match({{ id: 204, url: dlUrl, finalUrl: dlUrl, startTime: new Date(3110).toISOString() }}, 3110);
+  assert.ok(m3);
+  assert.equal(m3.requestId, "rep3");
+
+  // 晚到的同址 POST 依然触发 fail-closed
+  repeat.observe(
+    {{ requestId: "rep-post", method: "POST", url: dlUrl, tabId: 4, type: "main_frame", timeStamp: 3200 }},
+    3200,
+  );
+  assert.equal(
+    repeat.candidate({{ id: 204, url: dlUrl, finalUrl: dlUrl, startTime: new Date(3110).toISOString() }}, 3210),
+    null,
+  );
+}}
+
+// 8) 客户端重定向下载（OBS 欢迎页 POST->302->200 HTML + window.location.href / <meta refresh> / 隐藏 iframe）
+{{
+  const clientRedir = new DownloadRequests();
+  const redirectEndpoint = "https://obsproject.com/zh-cn/welcome-redirect";
+  const welcomeUrl = "https://obsproject.com/zh-cn/welcome";
+  const cdnUrl = "https://cdn-fastly.obsproject.com/downloads/OBS-Studio-33.0.3-macos-apple.dmg";
+
+  // 第 1 次点击 OBS：新标签页 tab 20 经 POST /welcome-redirect -> 302 -> GET /welcome (200 HTML)
+  clientRedir.observe(
+    {{ requestId: "obs-p1", method: "POST", url: redirectEndpoint, tabId: 20, type: "main_frame", timeStamp: 1000 }},
+    1000,
+  );
+  clientRedir.observe(
+    {{
+      requestId: "obs-p1",
+      method: "POST",
+      url: redirectEndpoint,
+      tabId: 20,
+      type: "main_frame",
+      statusCode: 302,
+      redirectUrl: welcomeUrl,
+    }},
+    1050,
+  );
+  clientRedir.observe(
+    {{ requestId: "obs-p1", method: "GET", url: welcomeUrl, tabId: 20, type: "main_frame", timeStamp: 1060 }},
+    1060,
+  );
+  clientRedir.observe(
+    {{ requestId: "obs-p1", method: "GET", url: welcomeUrl, tabId: 20, type: "main_frame", statusCode: 200 }},
+    1100,
+  );
+  // 欢迎页内联脚本 window.location.href 发起独立 GET 下载
+  clientRedir.observe(
+    {{
+      requestId: "obs-d1",
+      method: "GET",
+      url: cdnUrl,
+      tabId: 20,
+      type: "main_frame",
+      timeStamp: 1200,
+      initiator: "https://obsproject.com",
+    }},
+    1200,
+    () => ({{ altBypass: false }}),
+  );
+  clientRedir.observe(
+    {{
+      requestId: "obs-d1",
+      method: "GET",
+      url: cdnUrl,
+      tabId: 20,
+      type: "main_frame",
+      statusCode: 200,
+      sizeBytes: 209_590_030,
+    }},
+    1300,
+  );
+  const obsM1 = clientRedir.match(
+    {{ id: 301, url: welcomeUrl, finalUrl: cdnUrl, startTime: new Date(1310).toISOString() }},
+    1310,
+  );
+  assert.ok(obsM1);
+  assert.equal(obsM1.requestId, "obs-d1");
+  assert.equal(obsM1.tabId, 20);
+
+  // 第 2 次点击 OBS：新标签页 tab 21 再次完成完整欢迎页 + CDN 下载，必须跳过已归属 301 的 obs-d1
+  clientRedir.observe(
+    {{ requestId: "obs-p2", method: "GET", url: welcomeUrl, tabId: 21, type: "main_frame", timeStamp: 2000 }},
+    2000,
+  );
+  clientRedir.observe(
+    {{ requestId: "obs-p2", method: "GET", url: welcomeUrl, tabId: 21, type: "main_frame", statusCode: 200 }},
+    2050,
+  );
+  clientRedir.observe(
+    {{
+      requestId: "obs-d2",
+      method: "GET",
+      url: cdnUrl,
+      tabId: 21,
+      type: "main_frame",
+      timeStamp: 2100,
+      initiator: "https://obsproject.com",
+    }},
+    2100,
+  );
+  clientRedir.observe(
+    {{ requestId: "obs-d2", method: "GET", url: cdnUrl, tabId: 21, type: "main_frame", statusCode: 200 }},
+    2200,
+  );
+  const obsM2 = clientRedir.match(
+    {{ id: 302, url: welcomeUrl, finalUrl: cdnUrl, startTime: new Date(2210).toISOString() }},
+    2210,
+  );
+  assert.ok(obsM2);
+  assert.equal(obsM2.requestId, "obs-d2");
+  assert.equal(obsM2.tabId, 21);
+
+  // 隐藏 sub_frame <meta refresh> 且目标经过服务端 302 重定向到镜像站同样支持
+  const framePage = "https://mirror.example.test/start-download";
+  const hopUrl = "https://dl.example.test/go";
+  const mirrorUrl = "https://cdn2.example.test/archive.zip";
+  clientRedir.observe(
+    {{ requestId: "sf-p", method: "GET", url: framePage, tabId: 25, type: "sub_frame", timeStamp: 3000 }},
+    3000,
+  );
+  clientRedir.observe(
+    {{ requestId: "sf-p", method: "GET", url: framePage, tabId: 25, type: "sub_frame", statusCode: 200 }},
+    3020,
+  );
+  clientRedir.observe(
+    {{ requestId: "sf-d", method: "GET", url: hopUrl, tabId: 25, type: "sub_frame", timeStamp: 3050 }},
+    3050,
+  );
+  clientRedir.observe(
+    {{
+      requestId: "sf-d",
+      method: "GET",
+      url: hopUrl,
+      tabId: 25,
+      type: "sub_frame",
+      statusCode: 302,
+      redirectUrl: mirrorUrl,
+    }},
+    3060,
+  );
+  clientRedir.observe(
+    {{ requestId: "sf-d", method: "GET", url: mirrorUrl, tabId: 25, type: "sub_frame", timeStamp: 3070 }},
+    3070,
+  );
+  clientRedir.observe(
+    {{ requestId: "sf-d", method: "GET", url: mirrorUrl, tabId: 25, type: "sub_frame", statusCode: 200 }},
+    3090,
+  );
+  const sfMatched = clientRedir.match(
+    {{ id: 303, url: framePage, finalUrl: mirrorUrl, startTime: new Date(3100).toISOString() }},
+    3100,
+  );
+  assert.ok(sfMatched);
+  assert.equal(sfMatched.requestId, "sf-d");
+
+  // 页面加载超过 30 秒 TTL 后触发客户端跳转：借助 resolveTabPageUrl + 同源 initiator 衔接；跨源或不同页拒绝
+  const aged = new DownloadRequests();
+  aged.observe(
+    {{
+      requestId: "aged-dl",
+      method: "GET",
+      url: cdnUrl,
+      tabId: 30,
+      type: "main_frame",
+      timeStamp: 50_000,
+      initiator: "https://obsproject.com",
+    }},
+    50_000,
+  );
+  aged.observe(
+    {{ requestId: "aged-dl", method: "GET", url: cdnUrl, tabId: 30, type: "main_frame", statusCode: 200 }},
+    50_100,
+  );
+  assert.equal(
+    aged.match(
+      {{ id: 304, url: welcomeUrl, finalUrl: cdnUrl, startTime: new Date(50_110).toISOString() }},
+      50_110,
+      () => "https://other.example.test/page",
+    ),
+    null,
+  );
+  const agedMatched = aged.match(
+    {{ id: 305, url: welcomeUrl, finalUrl: cdnUrl, startTime: new Date(50_110).toISOString() }},
+    50_110,
+    (tid) => (tid === 30 ? welcomeUrl + "#thanks" : ""),
+  );
+  assert.ok(agedMatched);
+  assert.equal(agedMatched.requestId, "aged-dl");
+
+  // 跨 Cookie Store 的欢迎页与下载请求绝不衔接
+  const crossStore = new DownloadRequests();
+  crossStore.observe(
+    {{
+      requestId: "cs-p",
+      method: "GET",
+      url: welcomeUrl,
+      tabId: 31,
+      type: "main_frame",
+      cookieStoreId: "firefox-default",
+      timeStamp: 1000,
+    }},
+    1000,
+  );
+  crossStore.observe(
+    {{
+      requestId: "cs-p",
+      method: "GET",
+      url: welcomeUrl,
+      tabId: 31,
+      type: "main_frame",
+      cookieStoreId: "firefox-default",
+      statusCode: 200,
+    }},
+    1020,
+  );
+  crossStore.observe(
+    {{
+      requestId: "cs-d",
+      method: "GET",
+      url: cdnUrl,
+      tabId: 31,
+      type: "main_frame",
+      cookieStoreId: "firefox-private",
+      timeStamp: 1050,
+    }},
+    1050,
+  );
+  crossStore.observe(
+    {{
+      requestId: "cs-d",
+      method: "GET",
+      url: cdnUrl,
+      tabId: 31,
+      type: "main_frame",
+      cookieStoreId: "firefox-private",
+      statusCode: 200,
+    }},
+    1080,
+  );
+  assert.equal(
+    crossStore.match({{ id: 306, url: welcomeUrl, finalUrl: cdnUrl, startTime: new Date(1090).toISOString() }}, 1090),
+    null,
+  );
+
+  // 带 #fragment 的同址服务端 3xx 绝不能绕过服务端重定向守卫落入客户端重定向
+  const hashGuard = new DownloadRequests();
+  const basePage = "https://site.example.test/page";
+  const cdnHash = "https://cdn.example.test/file.dmg";
+  hashGuard.observe(
+    {{ requestId: "hg-p", method: "GET", url: basePage, tabId: 40, type: "main_frame", timeStamp: 100 }},
+    100,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-p", method: "GET", url: basePage, tabId: 40, type: "main_frame", statusCode: 200 }},
+    110,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-r1", method: "POST", url: basePage, tabId: 40, type: "other", timeStamp: 200 }},
+    200,
+  );
+  hashGuard.observe(
+    {{
+      requestId: "hg-r1",
+      method: "POST",
+      url: basePage,
+      tabId: 40,
+      type: "other",
+      statusCode: 303,
+      redirectUrl: cdnHash,
+    }},
+    210,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-r2", method: "GET", url: cdnHash, tabId: 40, type: "main_frame", timeStamp: 220 }},
+    220,
+  );
+  hashGuard.observe(
+    {{ requestId: "hg-r2", method: "GET", url: cdnHash, tabId: 40, type: "main_frame", statusCode: 200 }},
+    240,
+  );
+  assert.equal(
+    hashGuard.match(
+      {{ id: 307, url: basePage + "#dl", finalUrl: cdnHash, startTime: new Date(250).toISOString() }},
+      250,
+    ),
+    null,
+  );
+
+  // 同路径 PRG 自重定向欢迎页（POST /welcome -> 302 /welcome -> 200 HTML）不被误杀，
+  // 且保留前驱 origin 与 hosts，快速连点的新在途 GET 不误杀首单二次复核
+  const selfPrg = new DownloadRequests();
+  const prgUrl = "https://excluded.example.test/welcome";
+  const partnerCdn = "https://cdn.partner.test/app.dmg";
+  selfPrg.observe(
+    {{ requestId: "prg-p1", method: "POST", url: prgUrl, tabId: 41, type: "main_frame", timeStamp: 1000 }},
+    1000,
+    () => ({{ altBypass: true }}),
+  );
+  selfPrg.observe(
+    {{
+      requestId: "prg-p1",
+      method: "POST",
+      url: prgUrl,
+      tabId: 41,
+      type: "main_frame",
+      statusCode: 302,
+      redirectUrl: prgUrl,
+    }},
+    1020,
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-p1", method: "GET", url: prgUrl, tabId: 41, type: "main_frame", timeStamp: 1030 }},
+    1030,
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-p1", method: "GET", url: prgUrl, tabId: 41, type: "main_frame", statusCode: 200 }},
+    1050,
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-d1", method: "GET", url: partnerCdn, tabId: 41, type: "main_frame", timeStamp: 1100 }},
+    1100,
+    () => ({{ altBypass: false }}),
+  );
+  selfPrg.observe(
+    {{ requestId: "prg-d1", method: "GET", url: partnerCdn, tabId: 41, type: "main_frame", statusCode: 200 }},
+    1120,
+  );
+  const prgMatch = selfPrg.match(
+    {{ id: 308, url: prgUrl, finalUrl: partnerCdn, startTime: new Date(1130).toISOString() }},
+    1130,
+  );
+  assert.ok(prgMatch);
+  assert.equal(prgMatch.requestId, "prg-d1");
+  assert.equal(prgMatch.clientRedirectFrom.origin.altBypass, true);
+  assert.equal(prgMatch.clientRedirectFrom.hosts.has("excluded.example.test"), true);
+  // 快速第 2 次点击打开的新在途 GET 页面请求不得破坏首单重验
+  selfPrg.observe(
+    {{ requestId: "prg-p2", method: "GET", url: prgUrl, tabId: 42, type: "main_frame", timeStamp: 1200 }},
+    1200,
+  );
+  assert.equal(
+    selfPrg.candidate(
+      {{ id: 308, url: prgUrl, finalUrl: partnerCdn, startTime: new Date(1130).toISOString() }},
+      1210,
+    ),
+    prgMatch,
+  );
+}}
+
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store
 assert.equal(isPrivateCookieStore("firefox-private"), true);
 assert.equal(isPrivateCookieStore("1"), true);
