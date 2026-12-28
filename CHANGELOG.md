@@ -2,6 +2,14 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.0.6] - 2026-12-28
+
+### 同链接重复点击与客户端重定向下载自动接管修复
+
+- **修复同一链接 30 秒内再次点击自动接管失效**（[#36](https://github.com/solen-app/extension/issues/36)、[#37](https://github.com/solen-app/extension/pull/37)）：在 `DownloadRequests.candidate()` 中跳过已归属历史下载项（`downloadId !== item.id`）的缓存记录，避免阻断后续崭新 GET 请求的匹配，同时保持单次网络请求不被重复消费、并发新 GET 不误杀在途交接、晚到同址 POST 仍严格 fail-closed。
+- **修复欢迎页客户端重定向（如 OBS 下载页）无法自动接管**（[#36](https://github.com/solen-app/extension/issues/36)、[#37](https://github.com/solen-app/extension/pull/37)）：适配 Chromium 将页面内 `window.location.href` 与 `<meta http-equiv="refresh">` 跳转写入 `DownloadItem.url`（前驱文档页）+ `DownloadItem.finalUrl`（实际下载地址）的客户端重定向机制，在无服务端 3xx 前驱冲突、最终地址唯一且全链路 GET，并核验同标签页同 Cookie Store 已响应文档页（或同源活跃文档）的前提下可靠衔接接管；完整保留前驱页 `Option`/`Alt` 临时放行、排除站点、HTTPS 降级检测与跨站 `sub_frame` Cookie 隔离。
+- **商店同步与向后兼容**：本版本与 Chrome Web Store、Microsoft Edge Add-ons 及 Mozilla AMO 公开商店同步发布，保持兼容 `Solen >= 0.7.1`（桌面端下载与文档见 `https://solenapp.org/`）。
+
 ## [1.0.5] - 2026-12-26
 
 ### 跨源重定向下载自动接管修复
