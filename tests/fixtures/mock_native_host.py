@@ -23,6 +23,7 @@ DEFAULT_CAPABILITIES: list[str] = [
     "stream_manifest",
     "preferred_quality",
     "scoped_cookies",
+    "cookie_push",
 ]
 
 
@@ -168,6 +169,40 @@ def build_response(req: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def handle_push_listener(cfg: dict[str, Any]) -> int:
+    push_queries = cfg.get("pushCookieQueries", [])
+    if cfg.get("consumePushCookieQueries", True) and push_queries:
+        cfg_path = os.environ.get("SOLEN_MOCK_HOST_CONFIG", "").strip()
+        if cfg_path:
+            next_cfg = dict(cfg)
+            next_cfg["pushCookieQueries"] = []
+            Path(cfg_path).write_text(json.dumps(next_cfg), encoding="utf-8")
+    if isinstance(push_queries, list):
+        for idx, query in enumerate(push_queries):
+            if not isinstance(query, dict):
+                continue
+            write_frame(
+                {
+                    "id": f"host-push-{idx}",
+                    "type": "query_site_cookies",
+                    "requestId": str(query.get("requestId", f"push-{idx}")),
+                    "url": str(query.get("url", "")),
+                    "sourceUrl": str(query.get("sourceUrl", "")),
+                    "incognito": bool(query.get("incognito", False)),
+                }
+            )
+            reply = read_frame()
+            if reply is None:
+                return 0
+            append_request_log(reply)
+    # 等待扩展侧断开或结束
+    while True:
+        frame = read_frame()
+        if frame is None:
+            return 0
+        append_request_log(frame)
+
+
 def main() -> int:
     initial_cfg = load_config()
     if initial_cfg.get("mode") == "crash_on_start":
@@ -180,6 +215,11 @@ def main() -> int:
         cfg = load_config()
         if cfg.get("mode") == "crash_on_start":
             return 1
+        if str(frame.get("type", "")) == "listen_host_queries":
+            if str(cfg.get("mode", "ready")) == "app_not_running":
+                write_frame({"type": "host_closing", "appRunning": False})
+                return 0
+            return handle_push_listener(cfg)
         reply = build_response(frame, cfg)
         write_frame(reply)
 

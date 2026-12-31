@@ -18,11 +18,9 @@ import {
   MAX_BATCH_ITEMS,
   MAX_INLINE_MANIFEST_BYTES,
   MAX_MEDIA_PER_TAB,
-  MAX_PENDING_COOKIE_REQUESTS,
   MAX_TAB_MANIFEST_CACHE_BYTES,
   METHOD_CACHE_TTL_MS,
   MIN_HOST_VERSION,
-  STORAGE_KEY_COOKIE_AUTHORIZED_SITES,
   STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
   STORAGE_KEY_OVERLAY_ENABLED_HOSTS,
 } from "./shared/constants.js";
@@ -37,17 +35,14 @@ import {
   utf8JsonByteLength,
 } from "./shared/batch.js";
 import {
-  applyCookieSiteAuthorization,
   attachManifestWithinBudget,
   attachScopedCookiesWithinBudget,
   buildStreamManifestAttachment,
-  checkUrlCookieAuthorization,
   extractSchemefulSite,
   filterMinimalCookiesForUrl,
   isNormalDefaultCookieStore,
   matchScopedCookiesToHeader,
   negotiateHostCapabilities,
-  normalizeAuthorizedCookieSites,
   parseCookieAuthTarget,
   sanitizeCapturedCookieHeader,
   selectNormalCookieStoreIds,
@@ -90,6 +85,7 @@ const bridge = new NativeBridgeClient({
 let appRunning = false;
 let hostCompatible = false;
 let hostCapabilities = negotiateHostCapabilities(null);
+let syncHostSeq = 0;
 let cachedPlatformOs = "";
 const autoTakeoverSupported = Boolean(api?.downloads);
 let webRequestSupported = false;
@@ -122,13 +118,6 @@ async function detectPlatformOs() {
 let persistedDisabledOverlayHosts = [];
 let persistedEnabledOverlayHosts = [];
 let overlayPrefsLoaded = false;
-
-/** 普通窗口持久化的已授权向桌面端提供站点 Cookie 的站点列表（无痕窗口严禁读写） */
-let persistedAuthorizedCookieSites = [];
-let cookieAuthLoaded = false;
-
-/** @type {Map<string, { requestId: string, url: string, sourceUrl: string, authKey: string, site: string, protocol: string, createdAt: number }>} */
-const pendingCookieRequests = new Map();
 
 /**
  * 按 requestId 追踪重定向链的首跳源与协议，防止跨源或 HTTPS->HTTP 重定向泄漏敏感请求头。
@@ -443,97 +432,55 @@ function reportHandoff(request, ctx, filename, text, ok = false) {
   });
 }
 
-async function ensureCookieAuthLoaded() {
-  if (cookieAuthLoaded) {
-    return persistedAuthorizedCookieSites;
-  }
-  cookieAuthLoaded = true;
-  if (!api.storage?.local) {
-    return persistedAuthorizedCookieSites;
-  }
-  try {
-    const stored = await promisify(
-      api.storage.local.get.bind(api.storage.local),
-      [STORAGE_KEY_COOKIE_AUTHORIZED_SITES],
-    );
-    persistedAuthorizedCookieSites = normalizeAuthorizedCookieSites(
-      stored?.[STORAGE_KEY_COOKIE_AUTHORIZED_SITES],
-    );
-  } catch {
-    persistedAuthorizedCookieSites = [];
-  }
-  return persistedAuthorizedCookieSites;
-}
-
-function updateActionBadge() {
+/**
+ * 清理旧版（<= 1.0.x）可能残留的扩展角标与废弃站点白名单存储键。
+ */
+function clearLegacyCookieAuthArtifacts() {
   const actionApi = api.action || api.browserAction;
-  if (!actionApi?.setBadgeText) {
-    return;
-  }
-  const count = pendingCookieRequests.size;
-  const text = count > 0 ? (count > 9 ? "9+" : String(count)) : "";
-  try {
-    void actionApi.setBadgeText({ text });
-    if (count > 0 && actionApi.setBadgeBackgroundColor) {
-      void actionApi.setBadgeBackgroundColor({ color: "#38bdf8" });
+  if (actionApi?.setBadgeText) {
+    try {
+      void actionApi.setBadgeText({ text: "" });
+    } catch {
+      // 忽略浏览器不支持徽标的异常
     }
-  } catch {
-    // 忽略浏览器不支持徽标的异常
+  }
+  if (api.storage?.local?.remove) {
+    try {
+      void promisify(
+        api.storage.local.remove.bind(api.storage.local),
+        ["solenAuthorizedCookieSites"],
+      ).catch(() => {});
+    } catch {
+      // 忽略存储清理异常
+    }
   }
 }
 
-async function setCookieSiteAuthorized(authKey, authorized, incognito = false) {
-  if (incognito) {
-    return { ok: false, code: "incognito-forbidden", sites: [], normalizedKey: "" };
+function collectCookieQuerySourceUrls(frame) {
+  const urls = [];
+  if (typeof frame?.sourceUrl === "string" && frame.sourceUrl.trim()) {
+    urls.push(frame.sourceUrl.trim());
   }
-  await ensureCookieAuthLoaded();
-  const next = applyCookieSiteAuthorization({
-    authKey,
-    authorized: Boolean(authorized),
-    incognito: false,
-    persistedSites: persistedAuthorizedCookieSites,
-  });
-  if (!next.normalizedKey) {
-    return { ok: false, code: "invalid-site", sites: persistedAuthorizedCookieSites, normalizedKey: "" };
+  if (typeof frame?.pageUrl === "string" && frame.pageUrl.trim()) {
+    urls.push(frame.pageUrl.trim());
   }
-  persistedAuthorizedCookieSites = next.persistedSites;
-  if (next.shouldPersist && api.storage?.local) {
-    try {
-      await promisify(api.storage.local.set.bind(api.storage.local), {
-        [STORAGE_KEY_COOKIE_AUTHORIZED_SITES]: persistedAuthorizedCookieSites,
-      });
-    } catch {
-      // 存储写入失败不回滚当前内存撤权结果
+  if (Array.isArray(frame?.sourceUrls)) {
+    for (const raw of frame.sourceUrls) {
+      if (typeof raw === "string" && raw.trim()) {
+        urls.push(raw.trim());
+      }
     }
   }
-  return { ok: true, sites: persistedAuthorizedCookieSites, normalizedKey: next.normalizedKey };
-}
-
-async function revokeAllAuthorizedCookieSites(incognito = false) {
-  if (incognito) {
-    return { ok: false, code: "incognito-forbidden", sites: [] };
-  }
-  await ensureCookieAuthLoaded();
-  persistedAuthorizedCookieSites = [];
-  if (api.storage?.local) {
-    try {
-      await promisify(api.storage.local.set.bind(api.storage.local), {
-        [STORAGE_KEY_COOKIE_AUTHORIZED_SITES]: [],
-      });
-    } catch {
-      // 忽略存储写入异常
-    }
-  }
-  return { ok: true, sites: [] };
+  return urls;
 }
 
 /**
- * 在用户已授权的前提下，严格仅从普通浏览默认 Cookie Store 读取匹配目标 URL 的最小必要 Cookie。
- * 任何无痕标记、无痕/容器 Store、未授权域名或 HTTPS->HTTP 降级请求一律拒绝并返回空集。
+ * 自动从普通浏览默认 Cookie Store 读取匹配目标 URL 的最小必要 Cookie（安装即默认托管本机桌面端请求）。
+ * 任何无痕标记、无痕/容器 Store、非法 URL 或 HTTPS->HTTP 降级请求一律拒绝并返回空集。
  */
-async function readAuthorizedNormalSiteCookies(
+async function readNormalSiteCookies(
   targetUrl,
-  { sourceUrl = "", incognito = false, transientAllowedKey = "" } = {},
+  { sourceUrl = "", sourceUrls = [], incognito = false } = {},
 ) {
   if (incognito) {
     return {
@@ -546,18 +493,7 @@ async function readAuthorizedNormalSiteCookies(
       cookieHeader: "",
     };
   }
-  await ensureCookieAuthLoaded();
-  const persistedVerdict = checkUrlCookieAuthorization(targetUrl, persistedAuthorizedCookieSites, {
-    sourceUrl,
-  });
-  let authorized = persistedVerdict.authorized;
-  const target = persistedVerdict.target;
-  if (!authorized && target && transientAllowedKey) {
-    const transientVerdict = checkUrlCookieAuthorization(targetUrl, [transientAllowedKey], {
-      sourceUrl,
-    });
-    authorized = transientVerdict.authorized;
-  }
+  const target = parseCookieAuthTarget(targetUrl);
   if (!target) {
     return {
       ok: false,
@@ -569,24 +505,16 @@ async function readAuthorizedNormalSiteCookies(
       cookieHeader: "",
     };
   }
-  if (sourceUrl && isHttpsDowngrade(sourceUrl, targetUrl)) {
+  const allSources = [
+    ...(typeof sourceUrl === "string" && sourceUrl.trim() ? [sourceUrl.trim()] : []),
+    ...(Array.isArray(sourceUrls) ? sourceUrls.filter((s) => typeof s === "string" && s.trim()) : []),
+  ];
+  if (allSources.some((src) => isHttpsDowngrade(src, targetUrl))) {
     return {
       ok: false,
       status: "rejected-downgrade",
       code: "https-downgrade",
       site: target.site,
-      url: targetUrl,
-      cookies: [],
-      cookieHeader: "",
-    };
-  }
-  if (!authorized) {
-    return {
-      ok: false,
-      status: "authorization-required",
-      code: "site-not-authorized",
-      site: target.site,
-      authKey: target.authKey,
       url: targetUrl,
       cookies: [],
       cookieHeader: "",
@@ -651,7 +579,7 @@ async function readAuthorizedNormalSiteCookies(
     }
   }
   const filtered = filterMinimalCookiesForUrl(rawCollected, targetUrl, {
-    sourceUrl,
+    sourceUrls: allSources,
     allowedStorePredicate: (sid) => normalStoreIdSet.has(sid),
   });
   return {
@@ -665,50 +593,14 @@ async function readAuthorizedNormalSiteCookies(
   };
 }
 
-function enqueuePendingCookieRequest(req) {
-  const requestId = String(req?.requestId ?? req?.id ?? "").trim();
-  const url = String(req?.url || "").trim();
-  const sourceUrl = String(req?.sourceUrl || req?.pageUrl || "").trim();
-  if (!requestId || !url || req?.incognito === true) {
-    return null;
-  }
-  if (sourceUrl && isHttpsDowngrade(sourceUrl, url)) {
-    return null;
-  }
-  const target = parseCookieAuthTarget(url);
-  if (!target) {
-    return null;
-  }
-  const entry = {
-    requestId,
-    url,
-    sourceUrl,
-    authKey: target.authKey,
-    site: target.site,
-    protocol: target.protocol,
-    createdAt: Date.now(),
-  };
-  pendingCookieRequests.set(requestId, entry);
-  while (pendingCookieRequests.size > MAX_PENDING_COOKIE_REQUESTS) {
-    const oldest = pendingCookieRequests.keys().next().value;
-    if (!oldest) break;
-    pendingCookieRequests.delete(oldest);
-  }
-  updateActionBadge();
-  return entry;
-}
-
 async function handleHostCookieQueryFrame(frame) {
   const url = String(frame?.url || "").trim();
-  const sourceUrl = String(frame?.sourceUrl || frame?.pageUrl || "").trim();
+  const sourceUrls = collectCookieQuerySourceUrls(frame);
   const incognito = Boolean(frame?.incognito);
-  const result = await readAuthorizedNormalSiteCookies(url, {
-    sourceUrl,
+  const result = await readNormalSiteCookies(url, {
+    sourceUrls,
     incognito,
   });
-  if (result.status === "authorization-required") {
-    enqueuePendingCookieRequest(frame);
-  }
   return {
     type: "site_cookies_result",
     ok: result.ok,
@@ -721,8 +613,8 @@ async function handleHostCookieQueryFrame(frame) {
   };
 }
 
-async function deliverSiteCookiesResultToHost(requestId, resultPayload) {
-  if (!hostCapabilities.siteCookies) {
+async function deliverSiteCookiesResultToHost(requestId, resultPayload, forceAllowed = false) {
+  if (!forceAllowed && !hostCapabilities.siteCookies) {
     return { ok: false, skipped: true };
   }
   try {
@@ -739,8 +631,12 @@ async function deliverSiteCookiesResultToHost(requestId, resultPayload) {
   }
 }
 
-async function processHostCookieRequests(rawRequests) {
-  if (!hostCapabilities.siteCookies || !Array.isArray(rawRequests) || rawRequests.length === 0) {
+async function processHostCookieRequests(rawRequests, forceAllowed = false) {
+  if (
+    (!forceAllowed && !hostCapabilities.siteCookies) ||
+    !Array.isArray(rawRequests) ||
+    rawRequests.length === 0
+  ) {
     return;
   }
   const seenRequestIds = new Set();
@@ -751,39 +647,26 @@ async function processHostCookieRequests(rawRequests) {
     const url = String(req.url || "").trim();
     if (!requestId || !url || seenRequestIds.has(requestId)) continue;
     seenRequestIds.add(requestId);
-    const sourceUrl = String(req.sourceUrl || req.pageUrl || "").trim();
-    const result = await readAuthorizedNormalSiteCookies(url, {
-      sourceUrl,
+    const sourceUrls = collectCookieQuerySourceUrls(req);
+    const result = await readNormalSiteCookies(url, {
+      sourceUrls,
       incognito: Boolean(req.incognito),
     });
-    if (result.status === "granted") {
-      pendingCookieRequests.delete(requestId);
-      updateActionBadge();
-      pendingDeliveries.push(
-        deliverSiteCookiesResultToHost(requestId, {
-          ok: true,
-          status: "granted",
-          site: result.site,
-          url: result.url,
-          cookies: result.cookies,
-          cookieHeader: result.cookieHeader,
-        }),
-      );
-    } else if (result.status === "authorization-required") {
-      enqueuePendingCookieRequest({ ...req, requestId, url, sourceUrl });
-    } else {
-      pendingDeliveries.push(
-        deliverSiteCookiesResultToHost(requestId, {
-          ok: false,
+    pendingDeliveries.push(
+      deliverSiteCookiesResultToHost(
+        requestId,
+        {
+          ok: result.ok,
           status: result.status,
           code: result.code,
           site: result.site,
           url: result.url,
-          cookies: [],
-          cookieHeader: "",
-        }),
-      );
-    }
+          cookies: result.cookies,
+          cookieHeader: result.cookieHeader,
+        },
+        forceAllowed,
+      ),
+    );
   }
   if (pendingDeliveries.length > 0) {
     void Promise.allSettled(pendingDeliveries);
@@ -791,6 +674,7 @@ async function processHostCookieRequests(rawRequests) {
 }
 
 async function syncHostAndRules() {
+  const seq = ++syncHostSeq;
   try {
     const reply = await bridge.request("hello", {}, 3000);
     const explicitOutdated =
@@ -816,16 +700,29 @@ async function syncHostAndRules() {
       minHostVersion: MIN_HOST_VERSION,
     });
     const compatible = diag.state !== "version_outdated";
-    hostCompatible = compatible;
-    appRunning = Boolean(reply.appRunning && hostCompatible);
-    hostCapabilities = appRunning ? negotiateHostCapabilities(reply) : negotiateHostCapabilities(null);
-    if (appRunning && hostCapabilities.siteCookies) {
+    const nextAppRunning = Boolean(reply.appRunning && compatible);
+    const nextCapabilities = nextAppRunning
+      ? negotiateHostCapabilities(reply)
+      : negotiateHostCapabilities(null);
+    // 代际序号保护：避免早先超时的旧 hello 乱序返回误覆盖最新在线状态或误杀/误重建推送端口
+    if (seq === syncHostSeq) {
+      hostCompatible = compatible;
+      appRunning = nextAppRunning;
+      hostCapabilities = nextCapabilities;
+      if (appRunning && hostCapabilities.cookiePush) {
+        bridge.ensureHostQueryListener();
+      } else {
+        bridge.stopHostQueryListener();
+      }
+    }
+    // 宿主已在本次 hello 应答中出队下发的 cookieRequests 必须处理，不能因后续并发 hello 递增 seq 而丢弃
+    if (nextAppRunning && nextCapabilities.siteCookies) {
       const incomingQueries = [
         ...(Array.isArray(reply.cookieRequests) ? reply.cookieRequests : []),
         ...(Array.isArray(reply._inlineCookieQueries) ? reply._inlineCookieQueries : []),
       ];
       if (incomingQueries.length > 0) {
-        await processHostCookieRequests(incomingQueries);
+        await processHostCookieRequests(incomingQueries, true);
       }
     }
     return {
@@ -835,17 +732,21 @@ async function syncHostAndRules() {
       code: reply.code,
       hostVersion: reply.hostVersion,
       minExtensionVersion: reply.minExtensionVersion,
-      protocolVersion: hostCapabilities.protocolVersion,
-      capabilities: hostCapabilities.capabilities,
+      protocolVersion: nextCapabilities.protocolVersion,
+      capabilities: nextCapabilities.capabilities,
       rules: compatible ? reply.rules : null,
-      chooseVideo: hostCapabilities.chooseVideo,
-      siteCookies: hostCapabilities.siteCookies,
-      streamManifest: hostCapabilities.streamManifest,
+      chooseVideo: nextCapabilities.chooseVideo,
+      siteCookies: nextCapabilities.siteCookies,
+      streamManifest: nextCapabilities.streamManifest,
+      cookiePush: nextCapabilities.cookiePush,
     };
   } catch (err) {
-    hostCompatible = false;
-    appRunning = false;
-    hostCapabilities = negotiateHostCapabilities(null);
+    if (seq === syncHostSeq) {
+      hostCompatible = false;
+      appRunning = false;
+      hostCapabilities = negotiateHostCapabilities(null);
+      bridge.stopHostQueryListener();
+    }
     return {
       reachable: false,
       appRunning: false,
@@ -2101,8 +2002,8 @@ async function inspectManifestForTab(tabId, url, format, incognito, cookieStoreI
 if (api?.runtime?.onInstalled) {
   api.runtime.onInstalled.addListener(() => {
     setupContextMenu();
+    clearLegacyCookieAuthArtifacts();
     void ensureOverlayPrefsLoaded();
-    void ensureCookieAuthLoaded();
     void syncHostAndRules();
   });
 }
@@ -2110,8 +2011,8 @@ if (api?.runtime?.onInstalled) {
 if (api?.runtime?.onStartup) {
   api.runtime.onStartup.addListener(() => {
     setupContextMenu();
+    clearLegacyCookieAuthArtifacts();
     void ensureOverlayPrefsLoaded();
-    void ensureCookieAuthLoaded();
     void syncHostAndRules();
   });
 }
@@ -2899,9 +2800,6 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     "popup_state",
     "popup_open_settings",
     "popup_open_official_url",
-    "popup_cookie_set_site",
-    "popup_cookie_revoke_all",
-    "popup_cookie_respond_request",
   ]);
   if (POPUP_ONLY_TYPES.has(msg.type)) {
     const popupBaseUrl = api.runtime.getURL("popup/popup.html");
@@ -2918,10 +2816,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // 来自弹窗：获取当前状态、本页嗅探到的媒体列表、站点悬浮开关与普通窗口站点 Cookie 授权信息
+  // 来自弹窗：获取当前状态、本页嗅探到的媒体列表与站点悬浮开关
   if (msg.type === "popup_state") {
     void (async () => {
-      await Promise.all([ensureOverlayPrefsLoaded(), ensureCookieAuthLoaded()]);
+      await ensureOverlayPrefsLoaded();
       const [state, platformOs, tab] = await Promise.all([
         syncHostAndRules(),
         detectPlatformOs(),
@@ -2935,11 +2833,6 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tabUrl = tab?.url || "";
       const incognito = Boolean(tab?.incognito);
       const siteHost = extractHttpHost(tabUrl);
-      const cookieTarget = !incognito && tabUrl ? parseCookieAuthTarget(tabUrl) : null;
-      const cookieAuthVerdict =
-        !incognito && cookieTarget
-          ? checkUrlCookieAuthorization(tabUrl, persistedAuthorizedCookieSites)
-          : { authorized: false };
       sendResponse({
         ok: true,
         extensionVersion: EXTENSION_VERSION,
@@ -2961,206 +2854,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           : null,
         overlayEnabled: siteHost ? isOverlayEnabledForTab(tabUrl, incognito) : false,
         overlayDefaultSilent: siteHost ? isDefaultSilentOverlayHost(siteHost) : false,
-        cookieAuth: {
-          currentSite: cookieTarget ? cookieTarget.site : "",
-          currentAuthKey: cookieTarget ? cookieTarget.authKey : "",
-          currentAuthorized: Boolean(cookieAuthVerdict.authorized),
-          authorizedSites: incognito ? [] : [...persistedAuthorizedCookieSites],
-          pendingRequests: incognito ? [] : Array.from(pendingCookieRequests.values()),
-        },
         lastFeedback: tabId >= 0 ? consumeTabFeedback(tabId) : null,
         drmDetected: Boolean(bucket?.drmDetected),
         drmSystem: bucket?.drmSystem || null,
         media: items,
-      });
-    })();
-    return true;
-  }
-
-  // 来自弹窗：按站点（eTLD+1 或同源 HTTP）授予或撤销普通窗口 Cookie 共享权限
-  if (msg.type === "popup_cookie_set_site") {
-    void (async () => {
-      const tab = await getActiveTabSafe();
-      const incognito = Boolean(tab?.incognito || msg.incognito);
-      if (incognito) {
-        sendResponse({
-          ok: false,
-          code: "incognito-forbidden",
-          message: i18nMsg("cookieAuthIncognitoDisabled", "Site cookie sharing is disabled in private windows"),
-        });
-        return;
-      }
-      let authKey = typeof msg.authKey === "string" ? msg.authKey.trim().toLowerCase() : "";
-      if (!authKey && typeof msg.pageUrl === "string" && msg.pageUrl) {
-        const parsed = parseCookieAuthTarget(msg.pageUrl);
-        authKey = parsed ? parsed.authKey : "";
-      }
-      if (!authKey) {
-        sendResponse({
-          ok: false,
-          code: "invalid-site",
-          message: i18nMsg("errNoActiveSite", "Current tab is not a configurable website"),
-        });
-        return;
-      }
-      const updated = await setCookieSiteAuthorized(authKey, Boolean(msg.authorized), false);
-      if (!updated.ok || !updated.normalizedKey) {
-        sendResponse({
-          ok: false,
-          code: updated.code || "invalid-site",
-          message: i18nMsg("errNoActiveSite", "Current tab is not a configurable website"),
-        });
-        return;
-      }
-      const normKey = updated.normalizedKey;
-      const matchingPending = Array.from(pendingCookieRequests.values()).filter(
-        (pending) => pending.authKey === normKey,
-      );
-      for (const pending of matchingPending) {
-        pendingCookieRequests.delete(pending.requestId);
-      }
-      if (matchingPending.length > 0) {
-        updateActionBadge();
-        for (const pending of matchingPending) {
-          if (msg.authorized) {
-            const result = await readAuthorizedNormalSiteCookies(pending.url, {
-              sourceUrl: pending.sourceUrl,
-              incognito: false,
-            });
-            void deliverSiteCookiesResultToHost(pending.requestId, {
-              ok: result.ok,
-              status: result.status,
-              code: result.code,
-              site: result.site,
-              url: result.url,
-              cookies: result.cookies,
-              cookieHeader: result.cookieHeader,
-            });
-          } else {
-            void deliverSiteCookiesResultToHost(pending.requestId, {
-              ok: false,
-              status: "denied",
-              code: "site-revoked",
-              site: pending.site,
-              url: pending.url,
-              cookies: [],
-              cookieHeader: "",
-            });
-          }
-        }
-      }
-      sendResponse({
-        ok: true,
-        authorizedSites: updated.sites,
-        currentAuthorized: updated.sites.includes(normKey),
-      });
-    })();
-    return true;
-  }
-
-  // 来自弹窗：一键撤销全部已授权站点
-  if (msg.type === "popup_cookie_revoke_all") {
-    void (async () => {
-      const tab = await getActiveTabSafe();
-      if (tab?.incognito) {
-        sendResponse({
-          ok: false,
-          code: "incognito-forbidden",
-          message: i18nMsg("cookieAuthIncognitoDisabled", "Site cookie sharing is disabled in private windows"),
-        });
-        return;
-      }
-      const res = await revokeAllAuthorizedCookieSites(false);
-      for (const [reqId, pending] of Array.from(pendingCookieRequests.entries())) {
-        pendingCookieRequests.delete(reqId);
-        void deliverSiteCookiesResultToHost(reqId, {
-          ok: false,
-          status: "denied",
-          code: "site-revoked",
-          site: pending.site,
-          url: pending.url,
-          cookies: [],
-          cookieHeader: "",
-        });
-      }
-      updateActionBadge();
-      sendResponse({ ok: res.ok, authorizedSites: res.sites });
-    })();
-    return true;
-  }
-
-  // 来自弹窗：确认或拒绝桌面端发起的待授权站点 Cookie 请求
-  if (msg.type === "popup_cookie_respond_request") {
-    void (async () => {
-      const tab = await getActiveTabSafe();
-      if (tab?.incognito) {
-        sendResponse({
-          ok: false,
-          code: "incognito-forbidden",
-          message: i18nMsg("cookieAuthIncognitoDisabled", "Site cookie sharing is disabled in private windows"),
-        });
-        return;
-      }
-      const reqId = String(msg.requestId || "");
-      const pending = pendingCookieRequests.get(reqId);
-      if (!pending) {
-        sendResponse({ ok: false, code: "request-not-found", message: "Cookie request already handled" });
-        return;
-      }
-      const decision = String(msg.decision || "deny");
-      // 同一注册域下的挂起请求一并决议
-      const siblings = Array.from(pendingCookieRequests.values()).filter(
-        (item) => item.authKey === pending.authKey,
-      );
-      for (const item of siblings) {
-        pendingCookieRequests.delete(item.requestId);
-      }
-      updateActionBadge();
-
-      if (decision === "allow_remember") {
-        await setCookieSiteAuthorized(pending.authKey, true, false);
-      } else if (decision !== "allow_once") {
-        for (const item of siblings) {
-          await deliverSiteCookiesResultToHost(item.requestId, {
-            ok: false,
-            status: "denied",
-            code: "user-denied",
-            site: item.site,
-            url: item.url,
-            cookies: [],
-            cookieHeader: "",
-          });
-        }
-        sendResponse({
-          ok: true,
-          decision: "deny",
-          authorizedSites: [...persistedAuthorizedCookieSites],
-          pendingRequests: Array.from(pendingCookieRequests.values()),
-        });
-        return;
-      }
-
-      for (const item of siblings) {
-        const result = await readAuthorizedNormalSiteCookies(item.url, {
-          sourceUrl: item.sourceUrl,
-          incognito: false,
-          transientAllowedKey: decision === "allow_once" ? pending.authKey : "",
-        });
-        await deliverSiteCookiesResultToHost(item.requestId, {
-          ok: result.ok,
-          status: result.status,
-          code: result.code,
-          site: result.site,
-          url: result.url,
-          cookies: result.cookies,
-          cookieHeader: result.cookieHeader,
-        });
-      }
-      sendResponse({
-        ok: true,
-        decision,
-        authorizedSites: [...persistedAuthorizedCookieSites],
-        pendingRequests: Array.from(pendingCookieRequests.values()),
       });
     })();
     return true;
@@ -3314,8 +3011,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false;
 });
 
-// 启动时同步一次状态、菜单与站点悬浮开关
+// 启动时同步一次状态、菜单与站点悬浮开关，并清理旧版残留角标/白名单
 setupContextMenu();
+clearLegacyCookieAuthArtifacts();
 void ensureOverlayPrefsLoaded();
-void ensureCookieAuthLoaded();
 void syncHostAndRules();

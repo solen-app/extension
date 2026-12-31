@@ -13,12 +13,14 @@ export const CAPABILITY_SITE_COOKIES = "site_cookies";
 export const CAPABILITY_STREAM_MANIFEST = "stream_manifest";
 export const CAPABILITY_PREFERRED_QUALITY = "preferred_quality";
 export const CAPABILITY_SCOPED_COOKIES = "scoped_cookies";
+export const CAPABILITY_COOKIE_PUSH = "cookie_push";
 export const EXTENSION_CAPABILITIES = Object.freeze([
   CAPABILITY_CHOOSE_VIDEO,
   CAPABILITY_SITE_COOKIES,
   CAPABILITY_STREAM_MANIFEST,
   CAPABILITY_PREFERRED_QUALITY,
   CAPABILITY_SCOPED_COOKIES,
+  CAPABILITY_COOKIE_PUSH,
 ]);
 
 export const CONTEXT_MENU_DOWNLOAD_ID = "solen-download-single";
@@ -31,13 +33,9 @@ export const MAX_BATCH_ITEMS = 2000;
 export const STORAGE_KEY_OVERLAY_DISABLED_HOSTS = "solenOverlayDisabledHosts";
 export const STORAGE_KEY_OVERLAY_ENABLED_HOSTS = "solenOverlayEnabledHosts";
 
-// 普通窗口持久化「已授权向桌面端提供登录态 Cookie 的站点」键名（无痕/私密窗口严禁读写）
-export const STORAGE_KEY_COOKIE_AUTHORIZED_SITES = "solenAuthorizedCookieSites";
-
 // 单条内联流清单最大缓存与透传体积（256 KiB）及单标签页总缓存上限（512 KiB）
 export const MAX_INLINE_MANIFEST_BYTES = 256 * 1024;
 export const MAX_TAB_MANIFEST_CACHE_BYTES = 512 * 1024;
-export const MAX_PENDING_COOKIE_REQUESTS = 16;
 
 // 视频悬浮按钮最小逻辑尺寸阈值（像素），过滤小图标与装饰性动画视频
 export const VIDEO_OVERLAY_MIN_WIDTH = 200;
