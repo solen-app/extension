@@ -270,7 +270,20 @@ export class NativeBridgeClient {
       return false;
     }
     this._pushPort = port;
+    const safePost = (payload) => {
+      if (this._pushPort !== port) {
+        return;
+      }
+      try {
+        port.postMessage(payload);
+      } catch {
+        this.stopHostQueryListener();
+      }
+    };
     port.onDisconnect.addListener(() => {
+      // 消费 Chromium runtime.lastError / port.error，避免宿主正常退出时产生 Unchecked runtime.lastError 告警
+      void runtime.lastError;
+      void port.error;
       if (this._pushPort === port) {
         this._pushPort = null;
       }
@@ -287,10 +300,11 @@ export class NativeBridgeClient {
         (reply.type === "query_site_cookies" || reply.type === "get_site_cookies") &&
         this.onHostQuery
       ) {
-        void Promise.resolve(this.onHostQuery(reply))
+        void Promise.resolve()
+          .then(() => this.onHostQuery(reply))
           .then((queryReply) => {
-            if (this._pushPort === port && queryReply && typeof queryReply === "object") {
-              port.postMessage({
+            if (queryReply && typeof queryReply === "object") {
+              safePost({
                 ...(reply.id !== undefined ? { id: reply.id } : {}),
                 ...(reply.requestId !== undefined ? { requestId: reply.requestId } : {}),
                 ...queryReply,
@@ -298,17 +312,15 @@ export class NativeBridgeClient {
             }
           })
           .catch(() => {
-            if (this._pushPort === port) {
-              port.postMessage({
-                ...(reply.id !== undefined ? { id: reply.id } : {}),
-                ...(reply.requestId !== undefined ? { requestId: reply.requestId } : {}),
-                type: "site_cookies_result",
-                ok: false,
-                status: "error",
-                cookies: [],
-                cookieHeader: "",
-              });
-            }
+            safePost({
+              ...(reply.id !== undefined ? { id: reply.id } : {}),
+              ...(reply.requestId !== undefined ? { requestId: reply.requestId } : {}),
+              type: "site_cookies_result",
+              ok: false,
+              status: "error",
+              cookies: [],
+              cookieHeader: "",
+            });
           });
       }
     });

@@ -85,6 +85,7 @@ const bridge = new NativeBridgeClient({
 let appRunning = false;
 let hostCompatible = false;
 let hostCapabilities = negotiateHostCapabilities(null);
+let syncHostSeq = 0;
 let cachedPlatformOs = "";
 const autoTakeoverSupported = Boolean(api?.downloads);
 let webRequestSupported = false;
@@ -455,13 +456,31 @@ function clearLegacyCookieAuthArtifacts() {
   }
 }
 
+function collectCookieQuerySourceUrls(frame) {
+  const urls = [];
+  if (typeof frame?.sourceUrl === "string" && frame.sourceUrl.trim()) {
+    urls.push(frame.sourceUrl.trim());
+  }
+  if (typeof frame?.pageUrl === "string" && frame.pageUrl.trim()) {
+    urls.push(frame.pageUrl.trim());
+  }
+  if (Array.isArray(frame?.sourceUrls)) {
+    for (const raw of frame.sourceUrls) {
+      if (typeof raw === "string" && raw.trim()) {
+        urls.push(raw.trim());
+      }
+    }
+  }
+  return urls;
+}
+
 /**
  * 自动从普通浏览默认 Cookie Store 读取匹配目标 URL 的最小必要 Cookie（安装即默认托管本机桌面端请求）。
  * 任何无痕标记、无痕/容器 Store、非法 URL 或 HTTPS->HTTP 降级请求一律拒绝并返回空集。
  */
 async function readNormalSiteCookies(
   targetUrl,
-  { sourceUrl = "", incognito = false } = {},
+  { sourceUrl = "", sourceUrls = [], incognito = false } = {},
 ) {
   if (incognito) {
     return {
@@ -486,7 +505,11 @@ async function readNormalSiteCookies(
       cookieHeader: "",
     };
   }
-  if (sourceUrl && isHttpsDowngrade(sourceUrl, targetUrl)) {
+  const allSources = [
+    ...(typeof sourceUrl === "string" && sourceUrl.trim() ? [sourceUrl.trim()] : []),
+    ...(Array.isArray(sourceUrls) ? sourceUrls.filter((s) => typeof s === "string" && s.trim()) : []),
+  ];
+  if (allSources.some((src) => isHttpsDowngrade(src, targetUrl))) {
     return {
       ok: false,
       status: "rejected-downgrade",
@@ -556,7 +579,7 @@ async function readNormalSiteCookies(
     }
   }
   const filtered = filterMinimalCookiesForUrl(rawCollected, targetUrl, {
-    sourceUrl,
+    sourceUrls: allSources,
     allowedStorePredicate: (sid) => normalStoreIdSet.has(sid),
   });
   return {
@@ -572,10 +595,10 @@ async function readNormalSiteCookies(
 
 async function handleHostCookieQueryFrame(frame) {
   const url = String(frame?.url || "").trim();
-  const sourceUrl = String(frame?.sourceUrl || frame?.pageUrl || "").trim();
+  const sourceUrls = collectCookieQuerySourceUrls(frame);
   const incognito = Boolean(frame?.incognito);
   const result = await readNormalSiteCookies(url, {
-    sourceUrl,
+    sourceUrls,
     incognito,
   });
   return {
@@ -620,9 +643,9 @@ async function processHostCookieRequests(rawRequests) {
     const url = String(req.url || "").trim();
     if (!requestId || !url || seenRequestIds.has(requestId)) continue;
     seenRequestIds.add(requestId);
-    const sourceUrl = String(req.sourceUrl || req.pageUrl || "").trim();
+    const sourceUrls = collectCookieQuerySourceUrls(req);
     const result = await readNormalSiteCookies(url, {
-      sourceUrl,
+      sourceUrls,
       incognito: Boolean(req.incognito),
     });
     pendingDeliveries.push(
@@ -643,6 +666,7 @@ async function processHostCookieRequests(rawRequests) {
 }
 
 async function syncHostAndRules() {
+  const seq = ++syncHostSeq;
   try {
     const reply = await bridge.request("hello", {}, 3000);
     const explicitOutdated =
@@ -668,21 +692,28 @@ async function syncHostAndRules() {
       minHostVersion: MIN_HOST_VERSION,
     });
     const compatible = diag.state !== "version_outdated";
-    hostCompatible = compatible;
-    appRunning = Boolean(reply.appRunning && hostCompatible);
-    hostCapabilities = appRunning ? negotiateHostCapabilities(reply) : negotiateHostCapabilities(null);
-    if (appRunning && hostCapabilities.cookiePush) {
-      bridge.ensureHostQueryListener();
-    } else {
-      bridge.stopHostQueryListener();
-    }
-    if (appRunning && hostCapabilities.siteCookies) {
-      const incomingQueries = [
-        ...(Array.isArray(reply.cookieRequests) ? reply.cookieRequests : []),
-        ...(Array.isArray(reply._inlineCookieQueries) ? reply._inlineCookieQueries : []),
-      ];
-      if (incomingQueries.length > 0) {
-        await processHostCookieRequests(incomingQueries);
+    const nextAppRunning = Boolean(reply.appRunning && compatible);
+    const nextCapabilities = nextAppRunning
+      ? negotiateHostCapabilities(reply)
+      : negotiateHostCapabilities(null);
+    // 代际序号保护：避免早先超时的旧 hello 乱序返回误覆盖最新在线状态或误杀/误重建推送端口
+    if (seq === syncHostSeq) {
+      hostCompatible = compatible;
+      appRunning = nextAppRunning;
+      hostCapabilities = nextCapabilities;
+      if (appRunning && hostCapabilities.cookiePush) {
+        bridge.ensureHostQueryListener();
+      } else {
+        bridge.stopHostQueryListener();
+      }
+      if (appRunning && hostCapabilities.siteCookies) {
+        const incomingQueries = [
+          ...(Array.isArray(reply.cookieRequests) ? reply.cookieRequests : []),
+          ...(Array.isArray(reply._inlineCookieQueries) ? reply._inlineCookieQueries : []),
+        ];
+        if (incomingQueries.length > 0) {
+          await processHostCookieRequests(incomingQueries);
+        }
       }
     }
     return {
@@ -692,19 +723,21 @@ async function syncHostAndRules() {
       code: reply.code,
       hostVersion: reply.hostVersion,
       minExtensionVersion: reply.minExtensionVersion,
-      protocolVersion: hostCapabilities.protocolVersion,
-      capabilities: hostCapabilities.capabilities,
+      protocolVersion: nextCapabilities.protocolVersion,
+      capabilities: nextCapabilities.capabilities,
       rules: compatible ? reply.rules : null,
-      chooseVideo: hostCapabilities.chooseVideo,
-      siteCookies: hostCapabilities.siteCookies,
-      streamManifest: hostCapabilities.streamManifest,
-      cookiePush: hostCapabilities.cookiePush,
+      chooseVideo: nextCapabilities.chooseVideo,
+      siteCookies: nextCapabilities.siteCookies,
+      streamManifest: nextCapabilities.streamManifest,
+      cookiePush: nextCapabilities.cookiePush,
     };
   } catch (err) {
-    hostCompatible = false;
-    appRunning = false;
-    hostCapabilities = negotiateHostCapabilities(null);
-    bridge.stopHostQueryListener();
+    if (seq === syncHostSeq) {
+      hostCompatible = false;
+      appRunning = false;
+      hostCapabilities = negotiateHostCapabilities(null);
+      bridge.stopHostQueryListener();
+    }
     return {
       reachable: false,
       appRunning: false,
@@ -1960,8 +1993,8 @@ async function inspectManifestForTab(tabId, url, format, incognito, cookieStoreI
 if (api?.runtime?.onInstalled) {
   api.runtime.onInstalled.addListener(() => {
     setupContextMenu();
+    clearLegacyCookieAuthArtifacts();
     void ensureOverlayPrefsLoaded();
-    void ensureCookieAuthLoaded();
     void syncHostAndRules();
   });
 }
@@ -1969,8 +2002,8 @@ if (api?.runtime?.onInstalled) {
 if (api?.runtime?.onStartup) {
   api.runtime.onStartup.addListener(() => {
     setupContextMenu();
+    clearLegacyCookieAuthArtifacts();
     void ensureOverlayPrefsLoaded();
-    void ensureCookieAuthLoaded();
     void syncHostAndRules();
   });
 }

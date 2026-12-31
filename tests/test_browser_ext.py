@@ -1857,13 +1857,15 @@ globalThis.fetch = async (url) => ({{
 
 let pushPortListeners = [];
 let pushPortDisconnected = 0;
+let onInstalledHandler = null;
+let onStartupHandler = null;
 globalThis.chrome = {{
   runtime: {{
     id: EXT_ID,
     lastError: null,
     getURL: (p) => `chrome-extension://${{EXT_ID}}/${{p}}`,
-    onInstalled: {{ addListener: () => {{}} }},
-    onStartup: {{ addListener: () => {{}} }},
+    onInstalled: {{ addListener: (fn) => {{ onInstalledHandler = fn; }} }},
+    onStartup: {{ addListener: (fn) => {{ onStartupHandler = fn; }} }},
     onMessage: {{
       addListener: (fn) => {{
         onMessageHandler = fn;
@@ -2211,7 +2213,14 @@ assert.equal(pushReply.ok, true);
 assert.equal(pushReply.status, "granted");
 assert.equal(pushReply.cookieHeader, "SID=NORMAL_USER");
 
-// 宿主请求无痕 Cookie 或 HTTPS->HTTP 明文降级时一律拦截，零 Cookie 查询
+// 校验 onInstalled 与 onStartup 生命周期回调无 ReferenceError 残留
+assert.equal(typeof onInstalledHandler, "function");
+assert.equal(typeof onStartupHandler, "function");
+onInstalledHandler();
+onStartupHandler();
+await new Promise((r) => setTimeout(r, 30));
+
+// 宿主请求无痕 Cookie 或混合来源 HTTPS->HTTP 明文降级时一律拦截，零 Cookie 查询
 cookieQueries.length = 0;
 hostSentMessages.length = 0;
 for (const fn of pushPortListeners) {{
@@ -2227,7 +2236,8 @@ for (const fn of pushPortListeners) {{
     type: "query_site_cookies",
     requestId: "push-down",
     url: "http://www.example.com/vip/stream",
-    sourceUrl: "https://www.example.com/page",
+    sourceUrl: "http://mid.example.com/redir",
+    pageUrl: "https://www.example.com/page",
     incognito: false,
   }});
 }}
