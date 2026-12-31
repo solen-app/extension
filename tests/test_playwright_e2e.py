@@ -1583,22 +1583,8 @@ def test_context_menu_stream_manifest_and_site_cookie_channel(
         tmp_path,
         install_manifest=True,
         initial_config={
-            "mode": "ready",
+            "mode": "app_not_running",
             "hostVersion": "0.9.0",
-            "cookieRequests": [
-                {
-                    "requestId": "e2e-cookie-1",
-                    "url": cookie_req_url,
-                    "sourceUrl": media_servers.watch_url,
-                }
-            ],
-            "pushCookieQueries": [
-                {
-                    "requestId": "e2e-push-cookie-1",
-                    "url": cookie_req_url,
-                    "sourceUrl": media_servers.watch_url,
-                }
-            ],
         },
     ) as harness:
         harness.context.add_cookies(
@@ -1609,6 +1595,26 @@ def test_context_menu_stream_manifest_and_site_cookie_channel(
                     "url": media_servers.origin_base,
                 }
             ]
+        )
+        harness.write_host_config(
+            {
+                "mode": "ready",
+                "hostVersion": "0.9.0",
+                "cookieRequests": [
+                    {
+                        "requestId": "e2e-cookie-1",
+                        "url": cookie_req_url,
+                        "sourceUrl": media_servers.watch_url,
+                    }
+                ],
+                "pushCookieQueries": [
+                    {
+                        "requestId": "e2e-push-cookie-1",
+                        "url": cookie_req_url,
+                        "sourceUrl": media_servers.watch_url,
+                    }
+                ],
+            }
         )
 
         before_hits = media_servers.counter.get("/streams/master.m3u8")

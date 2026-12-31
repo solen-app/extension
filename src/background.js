@@ -613,8 +613,8 @@ async function handleHostCookieQueryFrame(frame) {
   };
 }
 
-async function deliverSiteCookiesResultToHost(requestId, resultPayload) {
-  if (!hostCapabilities.siteCookies) {
+async function deliverSiteCookiesResultToHost(requestId, resultPayload, forceAllowed = false) {
+  if (!forceAllowed && !hostCapabilities.siteCookies) {
     return { ok: false, skipped: true };
   }
   try {
@@ -631,8 +631,12 @@ async function deliverSiteCookiesResultToHost(requestId, resultPayload) {
   }
 }
 
-async function processHostCookieRequests(rawRequests) {
-  if (!hostCapabilities.siteCookies || !Array.isArray(rawRequests) || rawRequests.length === 0) {
+async function processHostCookieRequests(rawRequests, forceAllowed = false) {
+  if (
+    (!forceAllowed && !hostCapabilities.siteCookies) ||
+    !Array.isArray(rawRequests) ||
+    rawRequests.length === 0
+  ) {
     return;
   }
   const seenRequestIds = new Set();
@@ -649,15 +653,19 @@ async function processHostCookieRequests(rawRequests) {
       incognito: Boolean(req.incognito),
     });
     pendingDeliveries.push(
-      deliverSiteCookiesResultToHost(requestId, {
-        ok: result.ok,
-        status: result.status,
-        code: result.code,
-        site: result.site,
-        url: result.url,
-        cookies: result.cookies,
-        cookieHeader: result.cookieHeader,
-      }),
+      deliverSiteCookiesResultToHost(
+        requestId,
+        {
+          ok: result.ok,
+          status: result.status,
+          code: result.code,
+          site: result.site,
+          url: result.url,
+          cookies: result.cookies,
+          cookieHeader: result.cookieHeader,
+        },
+        forceAllowed,
+      ),
     );
   }
   if (pendingDeliveries.length > 0) {
@@ -706,14 +714,15 @@ async function syncHostAndRules() {
       } else {
         bridge.stopHostQueryListener();
       }
-      if (appRunning && hostCapabilities.siteCookies) {
-        const incomingQueries = [
-          ...(Array.isArray(reply.cookieRequests) ? reply.cookieRequests : []),
-          ...(Array.isArray(reply._inlineCookieQueries) ? reply._inlineCookieQueries : []),
-        ];
-        if (incomingQueries.length > 0) {
-          await processHostCookieRequests(incomingQueries);
-        }
+    }
+    // 宿主已在本次 hello 应答中出队下发的 cookieRequests 必须处理，不能因后续并发 hello 递增 seq 而丢弃
+    if (nextAppRunning && nextCapabilities.siteCookies) {
+      const incomingQueries = [
+        ...(Array.isArray(reply.cookieRequests) ? reply.cookieRequests : []),
+        ...(Array.isArray(reply._inlineCookieQueries) ? reply._inlineCookieQueries : []),
+      ];
+      if (incomingQueries.length > 0) {
+        await processHostCookieRequests(incomingQueries, true);
       }
     }
     return {
