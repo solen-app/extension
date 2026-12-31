@@ -2,6 +2,14 @@
 
 面向使用者与扩展商店审核的变更记录。每个版本一节，标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，发版时该节内容自动提取为 GitHub Release 说明。
 
+## [1.1.0] - 2027-01-01
+
+### 登录态自动接管修复、弹窗精简与本机即时推送通道
+
+- **修复需要登录态的下载被接管后丢失 Cookie 与鉴权头**（[#39](https://github.com/solen-app/extension/issues/39)、[#40](https://github.com/solen-app/extension/pull/40)）：通过 `webRequest.onBeforeSendHeaders`（Chromium `extraHeaders` + Firefox 兼容）建立独立下载请求头 TTL 缓存，完整捕获浏览器实发的 `Cookie`、`Authorization`、`Referer` 与 `Origin`，解决 `rel="noopener noreferrer"`、`SameSite=Strict`、隐藏 `<iframe>` 与 HTTP Basic Auth 等场景的登录态丢失问题；同时补齐权威空 Cookie 区分、CHIPS 分区隔离、非 ASCII Cookie 清洗、HTTPS→HTTP 明文降级拦截与 `scoped_cookies` 协议能力协商。
+- **安装即默认全自动托管本机站点登录态并简化弹窗**（[#41](https://github.com/solen-app/extension/issues/41)、[#42](https://github.com/solen-app/extension/pull/42)）：彻底移除弹窗内「允许向 Solen 提供此网站的登录状态」开关、已授权站点管理列表及待审批确认卡片，收到本机 Solen 桌面端查询时自动按目标 URL 返回普通窗口最小必要 Cookie（继续严守无痕窗口隔离与 HTTPS→HTTP 明文降级拦截），并在桌面端支持 `cookie_push` 能力时维护轻量级即时推送通道以消除人工审批与等待延迟。
+- **商店同步与向后兼容**：本版本与 Chrome Web Store、Microsoft Edge Add-ons 及 Mozilla AMO 公开商店同步发布，保持向后兼容 `Solen >= 0.7.1`（跨子域 `scoped_cookies` 与即时 `cookie_push` 能力将在桌面端升级至 `v0.9.0+` 后自动握手启用；桌面端下载与文档见 `https://solenapp.org/`）。
+
 ## [1.0.6] - 2026-12-28
 
 ### 同链接重复点击与客户端重定向下载自动接管修复
