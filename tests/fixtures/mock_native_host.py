@@ -22,6 +22,7 @@ DEFAULT_CAPABILITIES: list[str] = [
     "site_cookies",
     "stream_manifest",
     "preferred_quality",
+    "scoped_cookies",
 ]
 
 
