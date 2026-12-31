@@ -1584,10 +1584,17 @@ def test_context_menu_stream_manifest_and_site_cookie_channel(
         install_manifest=True,
         initial_config={
             "mode": "ready",
-            "hostVersion": "0.8.0",
+            "hostVersion": "0.9.0",
             "cookieRequests": [
                 {
                     "requestId": "e2e-cookie-1",
+                    "url": cookie_req_url,
+                    "sourceUrl": media_servers.watch_url,
+                }
+            ],
+            "pushCookieQueries": [
+                {
+                    "requestId": "e2e-push-cookie-1",
                     "url": cookie_req_url,
                     "sourceUrl": media_servers.watch_url,
                 }
@@ -1632,10 +1639,9 @@ def test_context_menu_stream_manifest_and_site_cookie_channel(
         assert "/files/lecture-notes.pdf" in hrefs
         assert any("external-pack.zip" in h for h in hrefs)
 
-        # 2. 验证桌面端发起的站点 Cookie 请求在弹窗弹出确认框，点击「允许此网站」后回传普通窗口 Cookie
-        popup.wait_for_selector("#cookie-prompt-box:not(.hidden)", timeout_ms=5000)
-        harness.clear_host_log()
-        popup.click("#btn-cookie-allow")
+        # 2. 验证弹窗不再展示任何站点 Cookie 授权开关或审批框，
+        # 且桌面端查询（含 cookie_push 推送通道）均全自动静默回传普通窗口 Cookie
+        assert popup.evaluate("() => document.querySelector('#cookie-prompt-box, #site-cookie-row') === null") is True
 
         cookie_reply = harness.wait_for_host_request(
             lambda m: m.get("type") == "site_cookies_result" and m.get("requestId") == "e2e-cookie-1"
@@ -1644,10 +1650,12 @@ def test_context_menu_stream_manifest_and_site_cookie_channel(
         assert cookie_reply.get("status") == "granted"
         assert "SOLEN_SESSION=normal_token_99" in str(cookie_reply.get("cookieHeader", ""))
 
-        # 3. 验证一键撤销全部已授权站点后管理区域立即清空隐藏
-        popup.wait_for_selector("#cookie-sites-manage:not(.hidden)", timeout_ms=5000)
-        popup.click("#btn-revoke-all-cookies")
-        popup.wait_for_selector("#cookie-sites-manage.hidden", state="attached", timeout_ms=5000)
+        push_cookie_reply = harness.wait_for_host_request(
+            lambda m: m.get("type") == "site_cookies_result" and m.get("requestId") == "e2e-push-cookie-1"
+        )
+        assert push_cookie_reply.get("ok") is True
+        assert push_cookie_reply.get("status") == "granted"
+        assert "SOLEN_SESSION=normal_token_99" in str(push_cookie_reply.get("cookieHeader", ""))
 
         # 4. 验证交接已捕获主清单的 HLS 媒体时，按协商能力随帧内联透传 streamManifest 文本
         if engine == "firefox":

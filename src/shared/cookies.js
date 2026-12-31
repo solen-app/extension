@@ -1,15 +1,15 @@
-// 按注册域（eTLD+1）授权向桌面端提供普通窗口站点 Cookie、双向能力协商与流清单透传纯函数。
+// 本机普通窗口站点 Cookie 最小必要筛选、双向能力协商与流清单透传纯函数。
 //
 // 安全与隐私硬约束：
 // 1. 严格仅查询普通浏览默认 Cookie Store（Chromium "0"、Firefox "firefox-default"），
 //    无条件排除无痕 Store（"1"、"firefox-private"）与一切私密/隔离容器（"firefox-container-*"）；
-// 2. 首次访问某注册域（eTLD+1，拒绝纯公共后缀自身）须经用户明确确认授权，支持随时查看与一键撤销；
-// 3. HTTPS 站点授权严格绑定 https: 目标（严禁向 http: 明文降级回传任何 Cookie，即使 Cookie 未标 Secure），
+// 2. 严禁向 http: 明文降级回传任何 Cookie（即使 Cookie 未标 Secure），
 //    仅回传目标 URL 匹配的最小必要 Cookie，拦截 CRLF 控制字符与跨站分区 Cookie；
-// 4. 流清单透传受握手能力协商与 Native Messaging 单帧安全上限（960 KiB < 1 MiB）双重约束。
+// 3. 流清单透传受握手能力协商与 Native Messaging 单帧安全上限（960 KiB < 1 MiB）双重约束。
 
 import {
   CAPABILITY_CHOOSE_VIDEO,
+  CAPABILITY_COOKIE_PUSH,
   CAPABILITY_PREFERRED_QUALITY,
   CAPABILITY_SCOPED_COOKIES,
   CAPABILITY_SITE_COOKIES,
@@ -92,6 +92,9 @@ export function negotiateHostCapabilities(reply) {
   if (reply?.scopedCookies === true) {
     caps.add(CAPABILITY_SCOPED_COOKIES);
   }
+  if (reply?.cookiePush === true) {
+    caps.add(CAPABILITY_COOKIE_PUSH);
+  }
   const rawProto = Number(reply?.protocolVersion);
   const protocolVersion = Number.isInteger(rawProto) && rawProto >= 1 ? rawProto : 1;
   return {
@@ -102,6 +105,7 @@ export function negotiateHostCapabilities(reply) {
     streamManifest: caps.has(CAPABILITY_STREAM_MANIFEST),
     preferredQuality: caps.has(CAPABILITY_PREFERRED_QUALITY),
     scopedCookies: caps.has(CAPABILITY_SCOPED_COOKIES),
+    cookiePush: caps.has(CAPABILITY_COOKIE_PUSH),
   };
 }
 
@@ -172,116 +176,6 @@ export function parseCookieAuthTarget(rawUrl) {
     protocol: parsed.protocol,
     hostname,
     httpsRegistrable: false,
-  };
-}
-
-/**
- * 规范化持久化的已授权站点列表（去重、过滤非法项与纯公共后缀、按字母序稳定排列）。
- *
- * @param {unknown} rawList
- * @returns {string[]}
- */
-export function normalizeAuthorizedCookieSites(rawList) {
-  if (!Array.isArray(rawList)) {
-    return [];
-  }
-  const valid = new Set();
-  for (const item of rawList) {
-    const raw = typeof item === "string" ? item.trim().toLowerCase() : "";
-    if (!raw) continue;
-    if (raw.startsWith("https://") || raw.startsWith("http://")) {
-      const target = parseCookieAuthTarget(raw);
-      if (target && target.origin === raw) {
-        valid.add(target.authKey);
-      }
-      continue;
-    }
-    const host = normalizeHost(raw);
-    if (!host || isExactOnlyHost(host) || isPublicSuffixHost(host)) {
-      continue;
-    }
-    const site = extractRegistrableSite(host);
-    if (site && site === host) {
-      valid.add(site);
-    }
-  }
-  return Array.from(valid).sort();
-}
-
-/**
- * 校验目标 URL 是否已获得用户站点授权，并严防 HTTPS -> HTTP 降级。
- * - 注册域级授权（如 `"bilibili.com"`）**仅匹配 `https:` 目标 URL**，任何 `http://` 请求一律返回 false；
- * - 同源级授权（如 `"http://127.0.0.1:8080"`）仅精确匹配同一 `origin`；
- * - 若 `sourceUrl` 为 `https:` 而 `targetUrl` 为 `http:`，无条件拒绝。
- *
- * @param {string} targetUrl
- * @param {Iterable<string>} authorizedSites
- * @param {{ sourceUrl?: string }} [options]
- * @returns {{ authorized: boolean, target: ReturnType<typeof parseCookieAuthTarget>, matchedKey: string | null }}
- */
-export function checkUrlCookieAuthorization(targetUrl, authorizedSites, options = {}) {
-  const target = parseCookieAuthTarget(targetUrl);
-  if (!target) {
-    return { authorized: false, target: null, matchedKey: null };
-  }
-  if (options.sourceUrl && isHttpsDowngrade(options.sourceUrl, targetUrl)) {
-    return { authorized: false, target, matchedKey: null };
-  }
-  const normalizedSet = new Set(normalizeAuthorizedCookieSites(Array.from(authorizedSites || [])));
-  if (target.protocol === "https:") {
-    if (target.httpsRegistrable && normalizedSet.has(target.authKey)) {
-      return { authorized: true, target, matchedKey: target.authKey };
-    }
-    if (normalizedSet.has(target.origin)) {
-      return { authorized: true, target, matchedKey: target.origin };
-    }
-    return { authorized: false, target, matchedKey: null };
-  }
-  // http: 目标严禁命中注册域级 HTTPS 授权，仅允许显式精确同源 http:// 授权
-  if (normalizedSet.has(target.origin)) {
-    return { authorized: true, target, matchedKey: target.origin };
-  }
-  return { authorized: false, target, matchedKey: null };
-}
-
-/**
- * 变更持久化已授权站点集合（无痕窗口严禁调用持久化路径，若 incognito === true 恒返回 shouldPersist: false 且原样保留）。
- *
- * @param {{
- *   authKey: string,
- *   authorized: boolean,
- *   incognito?: boolean,
- *   persistedSites?: string[],
- * }} params
- * @returns {{ persistedSites: string[], shouldPersist: boolean }}
- */
-export function applyCookieSiteAuthorization({
-  authKey,
-  authorized,
-  incognito = false,
-  persistedSites = [],
-}) {
-  const base = normalizeAuthorizedCookieSites(persistedSites);
-  if (incognito) {
-    return { persistedSites: base, shouldPersist: false, normalizedKey: "" };
-  }
-  const targetCheck = normalizeAuthorizedCookieSites([authKey]);
-  if (targetCheck.length === 0) {
-    return { persistedSites: base, shouldPersist: false, normalizedKey: "" };
-  }
-  const validKey = targetCheck[0];
-  const next = new Set(base);
-  if (authorized) {
-    next.add(validKey);
-  } else {
-    next.delete(validKey);
-  }
-  const result = Array.from(next).sort();
-  const changed = result.length !== base.length || result.some((v, idx) => v !== base[idx]);
-  return {
-    persistedSites: result,
-    shouldPersist: changed,
-    normalizedKey: validKey,
   };
 }
 

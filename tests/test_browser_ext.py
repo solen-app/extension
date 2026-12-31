@@ -171,9 +171,6 @@ import {{
 import {{
   negotiateHostCapabilities,
   parseCookieAuthTarget,
-  normalizeAuthorizedCookieSites,
-  checkUrlCookieAuthorization,
-  applyCookieSiteAuthorization,
   isNormalDefaultCookieStore,
   selectNormalCookieStoreIds,
   cookiePathMatches,
@@ -1684,73 +1681,24 @@ const biliTarget = parseCookieAuthTarget("https://www.bilibili.com/video/BV1xx")
 assert.equal(biliTarget.authKey, "bilibili.com");
 assert.equal(biliTarget.httpsRegistrable, true);
 
-// 公共后缀自身（如 https://github.io/）不允许生成跨租户注册域授权键，仅绑定精确 origin
+// 公共后缀自身（如 https://github.io/）不允许生成跨租户注册域键，仅绑定精确 origin
 const pslTarget = parseCookieAuthTarget("https://github.io/about");
 assert.equal(pslTarget.httpsRegistrable, false);
 assert.equal(pslTarget.authKey, "https://github.io");
-assert.equal(checkUrlCookieAuthorization("https://alice.github.io/repo", ["https://github.io"]).authorized, false);
 
-// 明文 HTTP 严禁宽泛 eTLD+1 授权，且 HTTPS 注册域授权绝不向 http:// 明文请求降级放行
+// 明文 HTTP 仅绑定精确 origin，且携带 userinfo 的 URL 拒绝解析
 const httpTarget = parseCookieAuthTarget("http://intranet.example.com:8080/files");
 assert.equal(httpTarget.httpsRegistrable, false);
 assert.equal(httpTarget.authKey, "http://intranet.example.com:8080");
+assert.equal(parseCookieAuthTarget("https://user:pw@a.com/file"), null);
 
-assert.equal(
-  checkUrlCookieAuthorization("https://api.bilibili.com/x/playurl", ["bilibili.com"]).authorized,
-  true,
-);
-assert.equal(
-  checkUrlCookieAuthorization("http://api.bilibili.com/x/playurl", ["bilibili.com"]).authorized,
-  false,
-);
-assert.equal(
-  checkUrlCookieAuthorization("http://intranet.example.com:8080/dl", ["http://intranet.example.com:8080"]).authorized,
-  true,
-);
-assert.equal(
-  checkUrlCookieAuthorization("http://intranet.example.com:9090/dl", ["http://intranet.example.com:8080"]).authorized,
-  false,
-);
-assert.equal(
-  checkUrlCookieAuthorization(
-    "http://intranet.example.com:8080/dl",
-    ["http://intranet.example.com:8080"],
-    {{ sourceUrl: "https://intranet.example.com/portal" }},
-  ).authorized,
-  false,
-);
-
-// 无痕上下文严禁修改持久化站点授权列表，且非法公共后缀输入被规范化剔除
-assert.deepEqual(
-  normalizeAuthorizedCookieSites(["Bilibili.com", "co.uk", "github.io", "s3.amazonaws.com", "https://user:pw@a.com"]),
-  ["bilibili.com"],
-);
-const incogAuth = applyCookieSiteAuthorization({{
-  authKey: "bilibili.com",
-  authorized: true,
-  incognito: true,
-  persistedSites: [],
+const pushCaps = negotiateHostCapabilities({{
+  protocolVersion: 2,
+  capabilities: ["choose_video", "site_cookies", "scoped_cookies", "cookie_push"],
 }});
-assert.equal(incogAuth.shouldPersist, false);
-assert.deepEqual(incogAuth.persistedSites, []);
-
-const grantAuth = applyCookieSiteAuthorization({{
-  authKey: "bilibili.com",
-  authorized: true,
-  incognito: false,
-  persistedSites: [],
-}});
-assert.equal(grantAuth.shouldPersist, true);
-assert.deepEqual(grantAuth.persistedSites, ["bilibili.com"]);
-
-const revokeAuth = applyCookieSiteAuthorization({{
-  authKey: "bilibili.com",
-  authorized: false,
-  incognito: false,
-  persistedSites: grantAuth.persistedSites,
-}});
-assert.equal(revokeAuth.shouldPersist, true);
-assert.deepEqual(revokeAuth.persistedSites, []);
+assert.equal(pushCaps.cookiePush, true);
+assert.equal(pushCaps.scopedCookies, true);
+assert.equal(negotiateHostCapabilities({{ protocolVersion: 1 }}).cookiePush, false);
 
 // 8. 无痕与私密容器 Cookie Store 绝对隔离 + 最小必要 URL 匹配
 assert.equal(isNormalDefaultCookieStore("0"), true);
@@ -1907,6 +1855,8 @@ globalThis.fetch = async (url) => ({{
   text: async () => "#EXTM3U\\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\\nv.m3u8\\n",
 }});
 
+let pushPortListeners = [];
+let pushPortDisconnected = 0;
 globalThis.chrome = {{
   runtime: {{
     id: EXT_ID,
@@ -1921,12 +1871,23 @@ globalThis.chrome = {{
     }},
     connectNative: () => {{
       const msgListeners = [];
+      let isPush = false;
       return {{
         onDisconnect: {{ addListener: () => {{}} }},
         onMessage: {{ addListener: (fn) => msgListeners.push(fn) }},
-        disconnect: () => {{}},
+        disconnect: () => {{
+          if (isPush) pushPortDisconnected += 1;
+        }},
         postMessage: (msg) => {{
           hostSentMessages.push(msg);
+          if (msg.type === "listen_host_queries") {{
+            isPush = true;
+            pushPortListeners = msgListeners;
+            return;
+          }}
+          if (isPush) {{
+            return;
+          }}
           queueMicrotask(() => {{
             const baseRules = {{
               autoTakeover: true,
@@ -1951,10 +1912,10 @@ globalThis.chrome = {{
                     ok: true,
                     connected: true,
                     appRunning: true,
-                    hostVersion: "0.7.6",
+                    hostVersion: "0.9.0",
                     minExtensionVersion: "0.7.1",
                     protocolVersion: 2,
-                    capabilities: ["choose_video", "site_cookies", "stream_manifest"],
+                    capabilities: ["choose_video", "site_cookies", "stream_manifest", "cookie_push"],
                     chooseVideo: true,
                     rules: baseRules,
                     cookieRequests: pendingHostCookieReqs.splice(0),
@@ -2207,38 +2168,86 @@ assert.equal(
   false,
 );
 
-// B. 切换至新宿主 (0.7.6)：未授权站点绝不自动读 Cookie；恶意网页发送授权消息被拒绝
+// B. 切换至新宿主 (0.9.0)：默认全自动托管普通窗口站点 Cookie，零审批即问即答，绝不泄漏无痕凭据
 hostMode = "modern";
 cookieQueries.length = 0;
+hostSentMessages.length = 0;
 pendingHostCookieReqs.push({{
   requestId: "creq-1",
   url: "https://www.example.com/vip/stream",
 }});
 const modernState = await callBg({{ type: "popup_state" }});
-await new Promise((r) => setTimeout(r, 30));
+await new Promise((r) => setTimeout(r, 40));
 assert.equal(modernState.host.siteCookies, true);
-assert.equal(cookieQueries.length, 0);
-
-const spoofAttempt = await callBg(
-  {{ type: "popup_cookie_respond_request", requestId: "creq-1", decision: "allow_remember" }},
-  {{ id: EXT_ID, url: "https://evil.example.org/attack", tab: {{ id: 77 }} }},
-);
-assert.equal(spoofAttempt.code, "invalid-caller");
-
-// 弹窗明确授权：仅查询 storeId === "0"，绝不泄漏无痕凭据，且记忆站点到 storage.local
-const allowRes = await callBg({{
-  type: "popup_cookie_respond_request",
-  requestId: "creq-1",
-  decision: "allow_remember",
-}});
-assert.equal(allowRes.ok, true);
-assert.deepEqual(allowRes.authorizedSites, ["example.com"]);
+assert.equal(modernState.host.cookiePush, true);
+assert.equal(modernState.cookieAuth, undefined);
+assert.ok(cookieQueries.length >= 1);
 assert.equal(cookieQueries.every((q) => q.storeId === "0"), true);
 const cookieDeliver = hostSentMessages.find(
   (m) => m.type === "site_cookies_result" && m.requestId === "creq-1",
 );
 assert.equal(cookieDeliver.status, "granted");
 assert.equal(cookieDeliver.cookieHeader, "SID=NORMAL_USER");
+
+// 验证 cookie_push 持久化推送端口已建立，收到宿主推送的 query_site_cookies 毫秒级原通道回传
+assert.ok(hostSentMessages.some((m) => m.type === "listen_host_queries"));
+assert.ok(pushPortListeners.length > 0);
+hostSentMessages.length = 0;
+cookieQueries.length = 0;
+for (const fn of pushPortListeners) {{
+  fn({{
+    id: "host-push-0",
+    type: "query_site_cookies",
+    requestId: "push-req-1",
+    url: "https://www.example.com/vip/push-stream",
+    incognito: false,
+  }});
+}}
+await new Promise((r) => setTimeout(r, 40));
+const pushReply = hostSentMessages.find(
+  (m) => m.type === "site_cookies_result" && m.requestId === "push-req-1",
+);
+assert.equal(pushReply.ok, true);
+assert.equal(pushReply.status, "granted");
+assert.equal(pushReply.cookieHeader, "SID=NORMAL_USER");
+
+// 宿主请求无痕 Cookie 或 HTTPS->HTTP 明文降级时一律拦截，零 Cookie 查询
+cookieQueries.length = 0;
+hostSentMessages.length = 0;
+for (const fn of pushPortListeners) {{
+  fn({{
+    id: "host-push-incog",
+    type: "query_site_cookies",
+    requestId: "push-incog",
+    url: "https://www.example.com/vip/stream",
+    incognito: true,
+  }});
+  fn({{
+    id: "host-push-down",
+    type: "query_site_cookies",
+    requestId: "push-down",
+    url: "http://www.example.com/vip/stream",
+    sourceUrl: "https://www.example.com/page",
+    incognito: false,
+  }});
+}}
+await new Promise((r) => setTimeout(r, 40));
+assert.equal(cookieQueries.length, 0);
+assert.equal(
+  hostSentMessages.find((m) => m.requestId === "push-incog").status,
+  "rejected-incognito",
+);
+assert.equal(
+  hostSentMessages.find((m) => m.requestId === "push-down").status,
+  "rejected-downgrade",
+);
+
+// 收到宿主关闭帧 host_closing 时立即断开监听端口（不阻塞 Windows 更新）
+const beforeDisc = pushPortDisconnected;
+for (const fn of pushPortListeners) {{
+  fn({{ type: "host_closing", appRunning: false }});
+}}
+assert.equal(pushPortDisconnected, beforeDisc + 1);
 
 // 新宿主下 choose_video 附带 streamManifest
 hostSentMessages.length = 0;
@@ -2250,27 +2259,6 @@ await callBg({{
 }});
 const modernChooseMsg = hostSentMessages.find((m) => m.type === "choose_video");
 assert.equal(modernChooseMsg.items[0].streamManifest.format, "hls");
-
-// 即使 example.com 已授权，向 http:// 明文降级请求 Cookie 也必须被拦截且不查 Cookie
-cookieQueries.length = 0;
-pendingHostCookieReqs.push({{
-  requestId: "creq-downgrade",
-  url: "http://www.example.com/vip/stream",
-}});
-await callBg({{ type: "popup_state" }});
-await new Promise((r) => setTimeout(r, 30));
-assert.equal(cookieQueries.length, 0);
-
-// 一键撤销全部授权后，再次查询不再自动读取 Cookie
-const revokeRes = await callBg({{ type: "popup_cookie_revoke_all" }});
-assert.deepEqual(revokeRes.authorizedSites, []);
-pendingHostCookieReqs.push({{
-  requestId: "creq-after-revoke",
-  url: "https://www.example.com/vip/stream",
-}});
-await callBg({{ type: "popup_state" }});
-await new Promise((r) => setTimeout(r, 30));
-assert.equal(cookieQueries.length, 0);
 """
     result = subprocess.run(
         [node, "--input-type=module", "-e", script],
@@ -2735,7 +2723,7 @@ globalThis.browser = {{
     sendNativeMessage: async (appId, payload) => {{
       nativeCalls.push({{ appId, payload }});
       if (payload.type === "hello") {{
-        const dupReq = {{ requestId: "req-1", url: "https://auth.example.com/v" }};
+        const dupReq = {{ requestId: "req-1", url: "https://video.example.com/v" }};
         return {{
           id: payload.id,
           ok: true,
@@ -2872,8 +2860,14 @@ assert.equal(popupState.browser, "safari");
 assert.equal(popupState.capabilities.autoTakeoverSupported, false);
 assert.equal(popupState.capabilities.webRequestSupported, false);
 assert.equal(popupState.host.appRunning, true);
-assert.equal(popupState.cookieAuth.pendingRequests.length, 1);
-assert.equal(popupState.cookieAuth.pendingRequests[0].requestId, "req-1");
+assert.equal(popupState.cookieAuth, undefined);
+await new Promise((r) => setTimeout(r, 40));
+const safariCookieDeliver = nativeCalls.find(
+  (c) => c.payload.type === "site_cookies_result" && c.payload.requestId === "req-1",
+);
+assert.ok(safariCookieDeliver);
+assert.equal(safariCookieDeliver.payload.status, "granted");
+assert.ok(safariCookieDeliver.payload.cookieHeader.includes("sid=normal-secret"));
 
 // 7. 普通窗口（persistent-1）下载携带普通窗口 Cookie；私密窗口（无匹配私密 Store）绝不跨 Store 泄漏普通窗口 Cookie
 await new Promise((resolve) => {{

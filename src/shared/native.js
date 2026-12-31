@@ -76,6 +76,7 @@ export class NativeBridgeClient {
     this.browser = options.browser || detectBrowserKind();
     this.nextId = 1;
     this.onHostQuery = typeof options.onHostQuery === "function" ? options.onHostQuery : null;
+    this._pushPort = null;
   }
 
   _runtime() {
@@ -84,7 +85,7 @@ export class NativeBridgeClient {
 
   _buildMessage(id, type, payload = {}) {
     const extraHandshake =
-      type === "hello" || type === "ping"
+      type === "hello" || type === "ping" || type === "listen_host_queries"
         ? {
             protocolVersion: NATIVE_PROTOCOL_VERSION,
             capabilities: [...EXTENSION_CAPABILITIES],
@@ -243,6 +244,92 @@ export class NativeBridgeClient {
     } finally {
       clearTimeout(timer);
       port.disconnect();
+    }
+  }
+
+  /**
+   * 维护单条面向本机桌面端的轻量推送监听通道（`listen_host_queries`），使桌面端粘贴链接时可毫秒级拉取普通窗口 Cookie。
+   * 桌面端退出或更新时通道立即收到关闭通知并断开，绝不空转或阻塞 Windows 更新。
+   */
+  ensureHostQueryListener() {
+    if (this._pushPort || !this.onHostQuery) {
+      return false;
+    }
+    const runtime = this._runtime();
+    if (
+      shouldUseOneShotNativeMessaging(this.browser, runtime) ||
+      !runtime ||
+      typeof runtime.connectNative !== "function"
+    ) {
+      return false;
+    }
+    let port;
+    try {
+      port = runtime.connectNative(NATIVE_HOST_NAME);
+    } catch {
+      return false;
+    }
+    this._pushPort = port;
+    port.onDisconnect.addListener(() => {
+      if (this._pushPort === port) {
+        this._pushPort = null;
+      }
+    });
+    port.onMessage.addListener((reply) => {
+      if (this._pushPort !== port || !reply || typeof reply !== "object") {
+        return;
+      }
+      if (reply.type === "host_closing" || reply.appRunning === false) {
+        this.stopHostQueryListener();
+        return;
+      }
+      if (
+        (reply.type === "query_site_cookies" || reply.type === "get_site_cookies") &&
+        this.onHostQuery
+      ) {
+        void Promise.resolve(this.onHostQuery(reply))
+          .then((queryReply) => {
+            if (this._pushPort === port && queryReply && typeof queryReply === "object") {
+              port.postMessage({
+                ...(reply.id !== undefined ? { id: reply.id } : {}),
+                ...(reply.requestId !== undefined ? { requestId: reply.requestId } : {}),
+                ...queryReply,
+              });
+            }
+          })
+          .catch(() => {
+            if (this._pushPort === port) {
+              port.postMessage({
+                ...(reply.id !== undefined ? { id: reply.id } : {}),
+                ...(reply.requestId !== undefined ? { requestId: reply.requestId } : {}),
+                type: "site_cookies_result",
+                ok: false,
+                status: "error",
+                cookies: [],
+                cookieHeader: "",
+              });
+            }
+          });
+      }
+    });
+    try {
+      port.postMessage(this._buildMessage("push-listen", "listen_host_queries", {}));
+    } catch {
+      this.stopHostQueryListener();
+      return false;
+    }
+    return true;
+  }
+
+  stopHostQueryListener() {
+    const port = this._pushPort;
+    this._pushPort = null;
+    if (port) {
+      try {
+        port.disconnect();
+      } catch {
+        // 忽略已断开端口异常
+      }
     }
   }
 }
