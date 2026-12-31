@@ -2958,6 +2958,7 @@ def test_takeover_captured_headers_and_scoped_cookies() -> None:
 import assert from "node:assert/strict";
 import {{
   attachScopedCookiesWithinBudget,
+  extractSchemefulSite,
   filterMinimalCookiesForUrl,
   matchScopedCookiesToHeader,
   negotiateHostCapabilities,
@@ -3028,6 +3029,72 @@ assert.deepEqual(
   chipsFiltered.cookies.map((c) => c.name),
   ["PART_OK"],
 );
+// 协议混淆防御：HTTP 顶层站点绝不能命中 HTTPS 分区 Cookie；公共后缀自身 fail-closed
+assert.equal(extractSchemefulSite("https://sub.parent.test:8443/p"), "https://parent.test");
+assert.equal(extractSchemefulSite("https://github.io/file"), "");
+const schemeConfusion = filterMinimalCookiesForUrl(
+  [
+    {{
+      name: "PART_HTTPS",
+      value: "chips-https",
+      domain: "dl.cdn.example",
+      hostOnly: true,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+      partitionKey: {{ topLevelSite: "https://app.parent.test" }},
+    }},
+  ],
+  "https://dl.cdn.example/files/pack.zip",
+  {{ nowMs, topLevelSite: "http://app.parent.test/page" }},
+);
+assert.deepEqual(schemeConfusion.cookies, []);
+const pslFailClosed = filterMinimalCookiesForUrl(
+  [
+    {{
+      name: "PART_EVIL",
+      value: "leak",
+      domain: "github.io",
+      hostOnly: true,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+      partitionKey: {{ topLevelSite: "https://evil.test" }},
+    }},
+  ],
+  "https://github.io/file.zip",
+  {{ nowMs }},
+);
+assert.deepEqual(pslFailClosed.cookies, []);
+
+// 同名同值冲突按实发频次上限与最窄域优先（host-only > 宽域），不放大 Cookie 作用域
+const narrowed = matchScopedCookiesToHeader(
+  [
+    {{
+      name: "sid",
+      value: "dup",
+      domain: ".cdn.example",
+      path: "/",
+      secure: true,
+      session: true,
+      expirationDate: null,
+    }},
+    {{
+      name: "sid",
+      value: "dup",
+      domain: "dl.cdn.example",
+      path: "/",
+      secure: true,
+      session: true,
+      expirationDate: null,
+    }},
+  ],
+  "sid=dup",
+);
+assert.equal(narrowed.length, 1);
+assert.equal(narrowed[0].domain, "dl.cdn.example");
 
 // 4. matchScopedCookiesToHeader 仅保留实发 Cookie 的结构化元信息，attachScopedCookiesWithinBudget 尊重能力与帧预算
 const matchedScoped = matchScopedCookiesToHeader(
@@ -3330,6 +3397,64 @@ assert.equal("cookies" in dlMsgOld, false);
 const oldHeaderMap = Object.fromEntries(dlMsgOld.headers.map(([k, v]) => [k.toLowerCase(), v]));
 assert.equal(oldHeaderMap["cookie"], "SID=strict-session-1");
 assert.equal(oldHeaderMap["authorization"], "Basic dXNlcjpwYXNz");
+
+// 6. 跨站 sub_frame 浏览器权威拒发 Cookie（捕获空 Cookie）时，绝不回退 cookies.getAll 补发 Lax/Strict Cookie
+hostCaps = ["choose_video", "site_cookies", "scoped_cookies"];
+const now3 = Date.now() + 200;
+const dlUrl3 = "http://dl.example.local/private/empty-cookie.zip";
+beforeReqListener({{
+  requestId: "req-auth-empty",
+  method: "GET",
+  url: dlUrl3,
+  tabId: 10,
+  type: "sub_frame",
+  timeStamp: now3,
+  initiator: "null",
+}});
+beforeSendListener({{
+  requestId: "req-auth-empty",
+  method: "GET",
+  url: dlUrl3,
+  tabId: 10,
+  frameId: 3,
+  type: "sub_frame",
+  requestHeaders: [],
+}});
+headersRecvListener({{
+  requestId: "req-auth-empty",
+  method: "GET",
+  url: dlUrl3,
+  tabId: 10,
+  frameId: 3,
+  type: "sub_frame",
+  statusCode: 200,
+  timeStamp: now3 + 10,
+  responseHeaders: [
+    {{ name: "Content-Type", value: "application/zip" }},
+    {{ name: "Content-Length", value: "5000000" }},
+  ],
+}});
+await new Promise((resolve) => {{
+  determineListener(
+    {{
+      id: 103,
+      url: dlUrl3,
+      finalUrl: dlUrl3,
+      filename: "empty-cookie.zip",
+      referrer: "",
+      state: "in_progress",
+      paused: false,
+      incognito: false,
+      fileSize: 5000000,
+      startTime: new Date(now3 + 20).toISOString(),
+    }},
+    resolve,
+  );
+}});
+const dlMsgEmpty = nativeCalls.findLast((m) => m.type === "download");
+assert.equal(dlMsgEmpty.url, dlUrl3);
+assert.equal(dlMsgEmpty.headers.some(([k]) => k.toLowerCase() === "cookie"), false);
+assert.equal("cookies" in dlMsgEmpty, false);
 """
     result = subprocess.run(
         [node, "--input-type=module", "-e", script],
