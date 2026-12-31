@@ -12,11 +12,13 @@ export const CAPABILITY_CHOOSE_VIDEO = "choose_video";
 export const CAPABILITY_SITE_COOKIES = "site_cookies";
 export const CAPABILITY_STREAM_MANIFEST = "stream_manifest";
 export const CAPABILITY_PREFERRED_QUALITY = "preferred_quality";
+export const CAPABILITY_SCOPED_COOKIES = "scoped_cookies";
 export const EXTENSION_CAPABILITIES = Object.freeze([
   CAPABILITY_CHOOSE_VIDEO,
   CAPABILITY_SITE_COOKIES,
   CAPABILITY_STREAM_MANIFEST,
   CAPABILITY_PREFERRED_QUALITY,
+  CAPABILITY_SCOPED_COOKIES,
 ]);
 
 export const CONTEXT_MENU_DOWNLOAD_ID = "solen-download-single";

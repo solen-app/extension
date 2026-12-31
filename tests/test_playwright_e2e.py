@@ -331,6 +331,79 @@ class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == "/auth-download.html":
+            iframe_url = f"http://127.0.0.1:{self.cross_port}/auth/iframe-secret.zip"
+            cross_site_url = f"http://localhost:{self.cross_port}/auth/iframe-secret.zip"
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'><title>Auth Downloads</title></head><body>"
+                "<a id='link-noreferrer-auth' href='/auth/strict-secret.zip'"
+                " target='_blank' rel='noopener noreferrer'>NoReferrer Strict Auth</a>"
+                f"<a id='link-cross-site-auth' href='{cross_site_url}' target='_blank'>Cross-Site Auth</a>"
+                "<button id='btn-iframe-auth' type='button'>Iframe Auth</button>"
+                "<script>"
+                "document.getElementById('btn-iframe-auth').addEventListener('click', () => {"
+                "  const f = document.createElement('iframe');"
+                "  f.style.display = 'none';"
+                f"  f.src = {json.dumps(iframe_url)};"
+                "  document.body.appendChild(f);"
+                "});"
+                "</script></body></html>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/auth/strict-secret.zip":
+            cookie_hdr = self.headers.get("Cookie", "")
+            if "AUTH_STRICT=strict_ok_99" not in cookie_hdr:
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"SOLEN-AUTH-STRICT-" + (b"X" * 2_500_000)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", "attachment; filename=strict-secret.zip")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/auth/iframe-secret.zip":
+            cookie_hdr = self.headers.get("Cookie", "")
+            if "IFRAME_SID=frame_ok_77" not in cookie_hdr:
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"SOLEN-AUTH-IFRAME-" + (b"Y" * 2_500_000)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", "attachment; filename=iframe-secret.zip")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/auth/basic-secret.zip":
+            auth_hdr = self.headers.get("Authorization", "")
+            if auth_hdr != "Basic c29sZW46c2VjcmV0":
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="SolenTest"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"SOLEN-AUTH-BASIC-" + (b"Z" * 2_500_000)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", "attachment; filename=basic-secret.zip")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/media/tiny-range.mp4":
             body = b"\x00" * 825
             self.send_response(206)
@@ -1812,4 +1885,135 @@ def test_chromium_cross_origin_anchor_download_redirect_takeover(
         time.sleep(0.8)
         post_downloads = [m for m in harness.read_host_requests() if m.get("type") == "download"]
         assert post_downloads == [], f"POST->303->GET 不应被自动接管，但收到: {post_downloads}"
+        page.close()
+
+
+def test_chromium_authenticated_download_takeover(
+    built_extensions: Path,
+    media_servers: LocalMediaServers,
+    tmp_path: Path,
+) -> None:
+    """实测真实 Chromium 中登录态下载（rel=noreferrer Strict Cookie、隐藏 iframe 跨站 Cookie、Basic Auth）接管保留。"""
+    import urllib.request
+
+    rules = {
+        "autoTakeover": True,
+        "minSizeBytes": 2_000_000,
+        "extensions": ["zip"],
+        "excludedSites": [],
+    }
+    with launch_extension_harness(
+        "chromium",
+        built_extensions,
+        tmp_path,
+        install_manifest=True,
+        initial_config={"mode": "ready", "hostVersion": "0.9.0", "rules": rules},
+    ) as harness:
+        harness.context.add_cookies(
+            [
+                {
+                    "name": "AUTH_STRICT",
+                    "value": "strict_ok_99",
+                    "url": media_servers.origin_base,
+                    "httpOnly": True,
+                    "sameSite": "Strict",
+                },
+                {
+                    "name": "IFRAME_SID",
+                    "value": "frame_ok_77",
+                    "url": f"http://127.0.0.1:{media_servers.cross_port}",
+                    "httpOnly": True,
+                    "sameSite": "Lax",
+                },
+                {
+                    "name": "IFRAME_SID",
+                    "value": "frame_ok_77",
+                    "url": f"http://localhost:{media_servers.cross_port}",
+                    "httpOnly": True,
+                    "sameSite": "Lax",
+                },
+            ]
+        )
+
+        page = harness.context.new_page()
+        cdp = harness.context.new_cdp_session(page)
+        cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+        page.goto(f"{media_servers.origin_base}/auth-download.html", wait_until="domcontentloaded")
+
+        # 1. rel="noopener noreferrer" + SameSite=Strict Cookie 的 HTTP 站点登录态下载
+        harness.clear_host_log()
+        page.click("#link-noreferrer-auth")
+        strict_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+        assert strict_req.get("mode") == "auto"
+        strict_headers = {str(k).lower(): str(v) for k, v in strict_req.get("headers", [])}
+        assert "AUTH_STRICT=strict_ok_99" in strict_headers.get("cookie", ""), strict_req
+        assert any(
+            c.get("name") == "AUTH_STRICT" and c.get("value") == "strict_ok_99" for c in strict_req.get("cookies", [])
+        ), strict_req
+
+        # 用宿主收到的 URL + headers 实际回放请求，验证确实具备登录态拿到文件主体
+        replay1 = urllib.request.Request(
+            strict_req["url"],
+            headers={k: v for k, v in strict_req["headers"]},
+        )
+        with urllib.request.urlopen(replay1, timeout=5) as resp1:
+            assert resp1.status == 200
+            assert resp1.read(18) == b"SOLEN-AUTH-STRICT-"
+
+        # 2. 隐藏 <iframe> (sub_frame) 触发的登录态下载
+        page.bring_to_front()
+        harness.clear_host_log()
+        page.click("#btn-iframe-auth")
+        iframe_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+        assert iframe_req.get("mode") == "auto"
+        iframe_headers = {str(k).lower(): str(v) for k, v in iframe_req.get("headers", [])}
+        assert "IFRAME_SID=frame_ok_77" in iframe_headers.get("cookie", ""), iframe_req
+
+        replay2 = urllib.request.Request(
+            iframe_req["url"],
+            headers={k: v for k, v in iframe_req["headers"]},
+        )
+        with urllib.request.urlopen(replay2, timeout=5) as resp2:
+            assert resp2.status == 200
+            assert resp2.read(18) == b"SOLEN-AUTH-IFRAME-"
+
+        # 3. 跨站 HTTP 顶层跳转下载（127.0.0.1 -> localhost，目标站有 Lax 登录态）
+        page.bring_to_front()
+        harness.clear_host_log()
+        page.click("#link-cross-site-auth")
+        cross_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+        assert cross_req.get("mode") == "auto"
+        cross_headers = {str(k).lower(): str(v) for k, v in cross_req.get("headers", [])}
+        assert "IFRAME_SID=frame_ok_77" in cross_headers.get("cookie", ""), cross_req
+
+        replay_cross = urllib.request.Request(
+            cross_req["url"],
+            headers={k: v for k, v in cross_req["headers"]},
+        )
+        with urllib.request.urlopen(replay_cross, timeout=5) as resp_cross:
+            assert resp_cross.status == 200
+            assert resp_cross.read(18) == b"SOLEN-AUTH-IFRAME-"
+
+        # 4. HTTP Basic Auth (Authorization: Basic) 受保护文件下载自动接管
+        harness.context.set_extra_http_headers({"Authorization": "Basic c29sZW46c2VjcmV0"})
+        basic_page = harness.context.new_page()
+        basic_cdp = harness.context.new_cdp_session(basic_page)
+        basic_cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+        harness.clear_host_log()
+        with contextlib.suppress(PlaywrightError):
+            basic_page.goto(f"{media_servers.origin_base}/auth/basic-secret.zip", timeout=5000)
+        basic_req = harness.wait_for_host_request(lambda m: m.get("type") == "download", timeout_sec=8.0)
+        assert basic_req.get("mode") == "auto"
+        basic_headers = {str(k).lower(): str(v) for k, v in basic_req.get("headers", [])}
+        assert basic_headers.get("authorization") == "Basic c29sZW46c2VjcmV0", basic_req
+
+        replay3 = urllib.request.Request(
+            basic_req["url"],
+            headers={k: v for k, v in basic_req["headers"]},
+        )
+        with urllib.request.urlopen(replay3, timeout=5) as resp3:
+            assert resp3.status == 200
+            assert resp3.read(17) == b"SOLEN-AUTH-BASIC-"
+
+        basic_page.close()
         page.close()

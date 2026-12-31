@@ -2945,3 +2945,521 @@ assert.equal(privateReq.payload.headers.some(([k]) => k.toLowerCase() === "cooki
         check=False,
     )
     assert result.returncode == 0, f"Safari 兼容单测失败：{result.stderr}"
+
+
+def test_takeover_captured_headers_and_scoped_cookies() -> None:
+    """验证自动接管复用浏览器真实发送的登录态请求头、CHIPS 分区 Cookie、非 ASCII 过滤与结构化域透传。"""
+    node = shutil.which("node")
+    assert node is not None, "测试环境需要 Node.js"
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    cookies_url = (src_dir / "shared" / "cookies.js").as_uri()
+    background_url = (src_dir / "background.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  attachScopedCookiesWithinBudget,
+  extractSchemefulSite,
+  filterMinimalCookiesForUrl,
+  matchScopedCookiesToHeader,
+  negotiateHostCapabilities,
+  sanitizeCapturedCookieHeader,
+}} from "{cookies_url}";
+
+// 1. 能力协商识别 scoped_cookies，旧版宿主默认关闭
+assert.equal(negotiateHostCapabilities({{ capabilities: ["scoped_cookies"] }}).scopedCookies, true);
+assert.equal(negotiateHostCapabilities({{ capabilities: ["site_cookies"] }}).scopedCookies, false);
+
+// 2. 清洗浏览器实发 Cookie：跳过中文非 ASCII / 控制字符 / 空名项，保留有效 ASCII 登录态
+assert.equal(
+  sanitizeCapturedCookieHeader("sid=abc123; nick=张三; bad\\r=1; =empty; token=xyz=99"),
+  "sid=abc123; token=xyz=99",
+);
+
+// 3. filterMinimalCookiesForUrl 过滤非 ASCII 值，并按 topLevelSite 精准放行同顶层 CHIPS 分区 Cookie
+const nowMs = 1_750_000_000_000;
+const chipsFiltered = filterMinimalCookiesForUrl(
+  [
+    {{
+      name: "SESSION",
+      value: "ok-1",
+      domain: ".example.com",
+      hostOnly: false,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+    }},
+    {{
+      name: "CN_NICK",
+      value: "测试用户",
+      domain: ".example.com",
+      hostOnly: false,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+    }},
+    {{
+      name: "PART_OK",
+      value: "chips-1",
+      domain: "dl.cdn.example",
+      hostOnly: true,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+      partitionKey: {{ topLevelSite: "https://app.parent.test" }},
+    }},
+    {{
+      name: "PART_OTHER",
+      value: "chips-leak",
+      domain: "dl.cdn.example",
+      hostOnly: true,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+      partitionKey: {{ topLevelSite: "https://evil.other.test" }},
+    }},
+  ],
+  "https://dl.cdn.example/files/pack.zip",
+  {{ nowMs, topLevelSite: "https://app.parent.test/page" }},
+);
+assert.deepEqual(
+  chipsFiltered.cookies.map((c) => c.name),
+  ["PART_OK"],
+);
+// 协议混淆防御：HTTP 顶层站点绝不能命中 HTTPS 分区 Cookie；公共后缀自身 fail-closed
+assert.equal(extractSchemefulSite("https://sub.parent.test:8443/p"), "https://parent.test");
+assert.equal(extractSchemefulSite("https://github.io/file"), "");
+const schemeConfusion = filterMinimalCookiesForUrl(
+  [
+    {{
+      name: "PART_HTTPS",
+      value: "chips-https",
+      domain: "dl.cdn.example",
+      hostOnly: true,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+      partitionKey: {{ topLevelSite: "https://app.parent.test" }},
+    }},
+  ],
+  "https://dl.cdn.example/files/pack.zip",
+  {{ nowMs, topLevelSite: "http://app.parent.test/page" }},
+);
+assert.deepEqual(schemeConfusion.cookies, []);
+const pslFailClosed = filterMinimalCookiesForUrl(
+  [
+    {{
+      name: "PART_EVIL",
+      value: "leak",
+      domain: "github.io",
+      hostOnly: true,
+      path: "/",
+      secure: true,
+      session: true,
+      storeId: "0",
+      partitionKey: {{ topLevelSite: "https://evil.test" }},
+    }},
+  ],
+  "https://github.io/file.zip",
+  {{ nowMs }},
+);
+assert.deepEqual(pslFailClosed.cookies, []);
+
+// 同名同值冲突按实发频次上限与最窄域优先（host-only > 宽域），不放大 Cookie 作用域
+const narrowed = matchScopedCookiesToHeader(
+  [
+    {{
+      name: "sid",
+      value: "dup",
+      domain: ".cdn.example",
+      path: "/",
+      secure: true,
+      session: true,
+      expirationDate: null,
+    }},
+    {{
+      name: "sid",
+      value: "dup",
+      domain: "dl.cdn.example",
+      path: "/",
+      secure: true,
+      session: true,
+      expirationDate: null,
+    }},
+  ],
+  "sid=dup",
+);
+assert.equal(narrowed.length, 1);
+assert.equal(narrowed[0].domain, "dl.cdn.example");
+
+// 4. matchScopedCookiesToHeader 仅保留实发 Cookie 的结构化元信息，attachScopedCookiesWithinBudget 尊重能力与帧预算
+const matchedScoped = matchScopedCookiesToHeader(
+  [
+    {{
+      name: "sid",
+      value: "abc",
+      domain: ".example.com",
+      path: "/",
+      secure: true,
+      session: true,
+      expirationDate: null,
+    }},
+    {{
+      name: "unsent",
+      value: "no",
+      domain: ".example.com",
+      path: "/",
+      secure: true,
+      session: true,
+      expirationDate: null,
+    }},
+  ],
+  "sid=abc; extra=1",
+);
+assert.deepEqual(matchedScoped.map((c) => c.name), ["sid"]);
+const attached = attachScopedCookiesWithinBudget(
+  {{ url: "https://dl.example.com/a.zip" }},
+  matchedScoped,
+  {{ scopedCookies: true }},
+);
+assert.equal(attached.cookies.length, 1);
+assert.equal(attached.cookies[0].domain, ".example.com");
+const omittedOldHost = attachScopedCookiesWithinBudget(
+  {{ url: "https://dl.example.com/a.zip" }},
+  matchedScoped,
+  {{ scopedCookies: false }},
+);
+assert.equal("cookies" in omittedOldHost, false);
+const omittedBudget = attachScopedCookiesWithinBudget(
+  {{ url: "https://dl.example.com/a.zip" }},
+  matchedScoped,
+  {{ scopedCookies: true }},
+  64,
+);
+assert.equal("cookies" in omittedBudget, false);
+
+// 5. 模拟真实 background.js 自动接管：验证 extraHeaders 捕获的 Cookie / Basic Auth / Referer 与 scoped_cookies 透传
+const nativeCalls = [];
+let beforeReqListener = null;
+let beforeSendListener = null;
+let beforeSendExtraSpec = null;
+let headersRecvListener = null;
+let determineListener = null;
+let hostCaps = ["choose_video", "site_cookies", "scoped_cookies"];
+
+globalThis.chrome = {{
+  runtime: {{
+    id: "pmollacndcnpihhfnhlmakahlehhinhg",
+    lastError: null,
+    getURL: (p) => `chrome-extension://pmollacndcnpihhfnhlmakahlehhinhg/${{p}}`,
+    onInstalled: {{ addListener: () => {{}} }},
+    onStartup: {{ addListener: () => {{}} }},
+    onMessage: {{ addListener: () => {{}} }},
+    connectNative: () => {{
+      let onMsg = null;
+      return {{
+        onMessage: {{ addListener: (fn) => {{ onMsg = fn; }} }},
+        onDisconnect: {{ addListener: () => {{}} }},
+        disconnect: () => {{}},
+        postMessage: (msg) => {{
+          nativeCalls.push(msg);
+          queueMicrotask(() => {{
+            if (msg.type === "hello") {{
+              onMsg({{
+                id: msg.id,
+                ok: true,
+                connected: true,
+                appRunning: true,
+                hostVersion: "0.9.0",
+                minExtensionVersion: "0.7.1",
+                protocolVersion: 2,
+                capabilities: hostCaps,
+                rules: {{
+                  autoTakeover: true,
+                  minSizeBytes: 1000,
+                  extensions: ["zip"],
+                  excludedSites: [],
+                }},
+              }});
+            }} else if (msg.type === "download") {{
+              onMsg({{ id: msg.id, ok: true, accepted: true, appRunning: true, taskId: 42 }});
+            }}
+          }});
+        }},
+      }};
+    }},
+  }},
+  tabs: {{
+    onCreated: {{ addListener: () => {{}} }},
+    onRemoved: {{ addListener: () => {{}} }},
+    onUpdated: {{ addListener: () => {{}} }},
+    get: (id, cb) => cb({{ id, url: "http://intranet.example.local/list", title: "Intranet", incognito: false }}),
+    query: (_q, cb) => cb([{{ id: 10, url: "http://intranet.example.local/list", incognito: false }}]),
+    sendMessage: (_id, _m, _o, cb) => cb?.(null),
+  }},
+  cookies: {{
+    getAllCookieStores: (cb) => cb([{{ id: "0", tabIds: [10], incognito: false }}]),
+    getAll: (query, cb) => {{
+      if (query.partitionKey) return cb([]);
+      cb([
+        {{
+          name: "SID",
+          value: "strict-session-1",
+          domain: ".example.local",
+          hostOnly: false,
+          path: "/",
+          secure: false,
+          sameSite: "strict",
+          session: true,
+          storeId: "0",
+        }},
+        {{
+          name: "CN_NAME",
+          value: "张三",
+          domain: ".example.local",
+          hostOnly: false,
+          path: "/",
+          secure: false,
+          sameSite: "lax",
+          session: true,
+          storeId: "0",
+        }},
+      ]);
+    }},
+  }},
+  downloads: {{
+    onDeterminingFilename: {{ addListener: (fn) => {{ determineListener = fn; }} }},
+    cancel: (_id, cb) => cb(),
+    erase: (_q, cb) => cb([]),
+  }},
+  webRequest: {{
+    onBeforeRequest: {{ addListener: (fn) => {{ beforeReqListener = fn; }} }},
+    onBeforeSendHeaders: {{
+      addListener: (fn, _filter, spec) => {{
+        beforeSendListener = fn;
+        beforeSendExtraSpec = spec;
+      }},
+    }},
+    onHeadersReceived: {{ addListener: (fn) => {{ headersRecvListener = fn; }} }},
+    onErrorOccurred: {{ addListener: () => {{}} }},
+  }},
+  contextMenus: {{
+    removeAll: (cb) => cb?.(),
+    create: () => {{}},
+    onClicked: {{ addListener: () => {{}} }},
+  }},
+  storage: {{
+    local: {{
+      get: (_k, cb) => cb({{}}),
+      set: (_v, cb) => cb?.(),
+    }},
+  }},
+  i18n: {{ getMessage: () => "" }},
+}};
+
+await import("{background_url}");
+await new Promise((r) => setTimeout(r, 30));
+
+// 验证 Chromium 启用了 extraHeaders
+assert.deepEqual(beforeSendExtraSpec, ["requestHeaders", "extraHeaders"]);
+
+// 模拟 rel="noopener noreferrer" + HTTP Basic Auth + SameSite=Strict Cookie + 中文杂项 Cookie 自动接管
+const now = Date.now();
+const dlUrl = "http://dl.example.local/private/archive.zip";
+beforeReqListener({{
+  requestId: "req-auth-1",
+  method: "GET",
+  url: dlUrl,
+  tabId: 10,
+  type: "sub_frame",
+  timeStamp: now,
+  initiator: "null",
+}});
+beforeSendListener({{
+  requestId: "req-auth-1",
+  method: "GET",
+  url: dlUrl,
+  tabId: 10,
+  frameId: 2,
+  type: "sub_frame",
+  requestHeaders: [
+    {{ name: "Cookie", value: "SID=strict-session-1; CN_NAME=张三" }},
+    {{ name: "Authorization", value: "Basic dXNlcjpwYXNz" }},
+    {{ name: "Referer", value: "http://intranet.example.local/list" }},
+  ],
+}});
+headersRecvListener({{
+  requestId: "req-auth-1",
+  method: "GET",
+  url: dlUrl,
+  tabId: 10,
+  frameId: 2,
+  type: "sub_frame",
+  statusCode: 200,
+  timeStamp: now + 10,
+  responseHeaders: [
+    {{ name: "Content-Type", value: "application/zip" }},
+    {{ name: "Content-Length", value: "5000000" }},
+  ],
+}});
+
+await new Promise((resolve) => {{
+  determineListener(
+    {{
+      id: 101,
+      url: dlUrl,
+      finalUrl: dlUrl,
+      filename: "archive.zip",
+      referrer: "",
+      state: "in_progress",
+      paused: false,
+      incognito: false,
+      fileSize: 5000000,
+      startTime: new Date(now + 20).toISOString(),
+    }},
+    resolve,
+  );
+}});
+
+const dlMsg = nativeCalls.findLast((m) => m.type === "download");
+assert.ok(dlMsg, "应触发自动接管");
+const headerMap = Object.fromEntries(dlMsg.headers.map(([k, v]) => [k.toLowerCase(), v]));
+assert.equal(headerMap["cookie"], "SID=strict-session-1");
+assert.equal(headerMap["authorization"], "Basic dXNlcjpwYXNz");
+assert.equal(headerMap["referer"], "http://intranet.example.local/list");
+assert.equal(dlMsg.pageUrl, "http://intranet.example.local/list");
+assert.ok(Array.isArray(dlMsg.cookies) && dlMsg.cookies.length === 1);
+assert.equal(dlMsg.cookies[0].domain, ".example.local");
+assert.equal(dlMsg.cookies[0].name, "SID");
+
+// 兼容旧版宿主（未宣告 scoped_cookies）：自动省略 cookies 字段但仍保留完整 Cookie 与 Authorization 头
+hostCaps = ["choose_video", "site_cookies"];
+const now2 = Date.now() + 100;
+const dlUrl2 = "http://dl.example.local/private/archive2.zip";
+beforeReqListener({{
+  requestId: "req-auth-2",
+  method: "GET",
+  url: dlUrl2,
+  tabId: 10,
+  type: "main_frame",
+  timeStamp: now2,
+}});
+beforeSendListener({{
+  requestId: "req-auth-2",
+  method: "GET",
+  url: dlUrl2,
+  tabId: 10,
+  frameId: 0,
+  type: "main_frame",
+  requestHeaders: [
+    {{ name: "Cookie", value: "SID=strict-session-1" }},
+    {{ name: "Authorization", value: "Basic dXNlcjpwYXNz" }},
+  ],
+}});
+headersRecvListener({{
+  requestId: "req-auth-2",
+  method: "GET",
+  url: dlUrl2,
+  tabId: 10,
+  frameId: 0,
+  type: "main_frame",
+  statusCode: 200,
+  timeStamp: now2 + 10,
+  responseHeaders: [
+    {{ name: "Content-Type", value: "application/zip" }},
+    {{ name: "Content-Length", value: "5000000" }},
+  ],
+}});
+await new Promise((resolve) => {{
+  determineListener(
+    {{
+      id: 102,
+      url: dlUrl2,
+      finalUrl: dlUrl2,
+      filename: "archive2.zip",
+      referrer: "",
+      state: "in_progress",
+      paused: false,
+      incognito: false,
+      fileSize: 5000000,
+      startTime: new Date(now2 + 20).toISOString(),
+    }},
+    resolve,
+  );
+}});
+const dlMsgOld = nativeCalls.findLast((m) => m.type === "download");
+assert.equal(dlMsgOld.url, dlUrl2);
+assert.equal("cookies" in dlMsgOld, false);
+const oldHeaderMap = Object.fromEntries(dlMsgOld.headers.map(([k, v]) => [k.toLowerCase(), v]));
+assert.equal(oldHeaderMap["cookie"], "SID=strict-session-1");
+assert.equal(oldHeaderMap["authorization"], "Basic dXNlcjpwYXNz");
+
+// 6. 跨站 sub_frame 浏览器权威拒发 Cookie（捕获空 Cookie）时，绝不回退 cookies.getAll 补发 Lax/Strict Cookie
+hostCaps = ["choose_video", "site_cookies", "scoped_cookies"];
+const now3 = Date.now() + 200;
+const dlUrl3 = "http://dl.example.local/private/empty-cookie.zip";
+beforeReqListener({{
+  requestId: "req-auth-empty",
+  method: "GET",
+  url: dlUrl3,
+  tabId: 10,
+  type: "sub_frame",
+  timeStamp: now3,
+  initiator: "null",
+}});
+beforeSendListener({{
+  requestId: "req-auth-empty",
+  method: "GET",
+  url: dlUrl3,
+  tabId: 10,
+  frameId: 3,
+  type: "sub_frame",
+  requestHeaders: [],
+}});
+headersRecvListener({{
+  requestId: "req-auth-empty",
+  method: "GET",
+  url: dlUrl3,
+  tabId: 10,
+  frameId: 3,
+  type: "sub_frame",
+  statusCode: 200,
+  timeStamp: now3 + 10,
+  responseHeaders: [
+    {{ name: "Content-Type", value: "application/zip" }},
+    {{ name: "Content-Length", value: "5000000" }},
+  ],
+}});
+await new Promise((resolve) => {{
+  determineListener(
+    {{
+      id: 103,
+      url: dlUrl3,
+      finalUrl: dlUrl3,
+      filename: "empty-cookie.zip",
+      referrer: "",
+      state: "in_progress",
+      paused: false,
+      incognito: false,
+      fileSize: 5000000,
+      startTime: new Date(now3 + 20).toISOString(),
+    }},
+    resolve,
+  );
+}});
+const dlMsgEmpty = nativeCalls.findLast((m) => m.type === "download");
+assert.equal(dlMsgEmpty.url, dlUrl3);
+assert.equal(dlMsgEmpty.headers.some(([k]) => k.toLowerCase() === "cookie"), false);
+assert.equal("cookies" in dlMsgEmpty, false);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"自动接管登录态单测失败：{result.stderr}"

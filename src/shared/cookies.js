@@ -11,6 +11,7 @@
 import {
   CAPABILITY_CHOOSE_VIDEO,
   CAPABILITY_PREFERRED_QUALITY,
+  CAPABILITY_SCOPED_COOKIES,
   CAPABILITY_SITE_COOKIES,
   CAPABILITY_STREAM_MANIFEST,
   MAX_INLINE_MANIFEST_BYTES,
@@ -26,6 +27,33 @@ import { isPrivateCookieStore, normalizeHost } from "./rules.js";
 
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const HEADER_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const VISIBLE_ASCII_COOKIE_VALUE_RE = /^[\t\x20-\x7e]*$/;
+const VISIBLE_ASCII_COOKIE_NAME_RE = /^[\x21-\x7e]+$/;
+
+/**
+ * 提取 CHIPS 规范定义的 schemeful site（`${protocol}//${eTLD+1}`，localhost/IP 返回 `${protocol}//${hostname}`）。
+ * 公共后缀自身、非法 URL 或携带 userinfo 时返回 `""`（fail-closed）。
+ *
+ * @param {string | null | undefined} rawUrl
+ * @returns {string}
+ */
+export function extractSchemefulSite(rawUrl) {
+  const target = parseCookieAuthTarget(String(rawUrl || ""));
+  if (!target) {
+    return "";
+  }
+  if (isExactOnlyHost(target.hostname)) {
+    return `${target.protocol}//${target.hostname}`;
+  }
+  if (isPublicSuffixHost(target.hostname)) {
+    return "";
+  }
+  const regSite = extractRegistrableSite(target.hostname);
+  if (!regSite || isPublicSuffixHost(regSite)) {
+    return "";
+  }
+  return `${target.protocol}//${regSite}`;
+}
 
 /**
  * 解析宿主 `hello` / `ping` 应答中的协议版本与能力集合。
@@ -61,6 +89,9 @@ export function negotiateHostCapabilities(reply) {
   if (reply?.preferredQuality === true) {
     caps.add(CAPABILITY_PREFERRED_QUALITY);
   }
+  if (reply?.scopedCookies === true) {
+    caps.add(CAPABILITY_SCOPED_COOKIES);
+  }
   const rawProto = Number(reply?.protocolVersion);
   const protocolVersion = Number.isInteger(rawProto) && rawProto >= 1 ? rawProto : 1;
   return {
@@ -70,6 +101,7 @@ export function negotiateHostCapabilities(reply) {
     siteCookies: caps.has(CAPABILITY_SITE_COOKIES),
     streamManifest: caps.has(CAPABILITY_STREAM_MANIFEST),
     preferredQuality: caps.has(CAPABILITY_PREFERRED_QUALITY),
+    scopedCookies: caps.has(CAPABILITY_SCOPED_COOKIES),
   };
 }
 
@@ -405,7 +437,9 @@ export function filterMinimalCookiesForUrl(rawCookies, targetUrl, options = {}) 
       : isNormalDefaultCookieStore;
   const nowSec = (options.nowMs ?? Date.now()) / 1000;
   const reqPath = parsedUrl.pathname || "/";
-  const targetRegSite = extractRegistrableSite(target.hostname);
+  const expectedTopSite = options.topLevelSite
+    ? extractSchemefulSite(String(options.topLevelSite))
+    : extractSchemefulSite(targetUrl);
 
   const matched = [];
   for (const c of rawCookies) {
@@ -415,7 +449,14 @@ export function filterMinimalCookiesForUrl(rawCookies, targetUrl, options = {}) 
     }
     const name = typeof c.name === "string" ? c.name.trim() : "";
     const value = typeof c.value === "string" ? c.value : "";
-    if (!name || HEADER_CONTROL_CHAR_RE.test(name) || HEADER_CONTROL_CHAR_RE.test(value) || /[;=]/.test(name)) {
+    if (
+      !name ||
+      HEADER_CONTROL_CHAR_RE.test(name) ||
+      HEADER_CONTROL_CHAR_RE.test(value) ||
+      /[;=]/.test(name) ||
+      !VISIBLE_ASCII_COOKIE_NAME_RE.test(name) ||
+      !VISIBLE_ASCII_COOKIE_VALUE_RE.test(value)
+    ) {
       continue;
     }
     const secure = Boolean(c.secure);
@@ -443,8 +484,8 @@ export function filterMinimalCookiesForUrl(rawCookies, targetUrl, options = {}) 
         continue;
       }
       if (c.partitionKey.topLevelSite) {
-        const partTarget = parseCookieAuthTarget(String(c.partitionKey.topLevelSite));
-        if (!partTarget || (targetRegSite && extractRegistrableSite(partTarget.hostname) !== targetRegSite)) {
+        const partSite = extractSchemefulSite(String(c.partitionKey.topLevelSite));
+        if (!expectedTopSite || !partSite || partSite !== expectedTopSite) {
           continue;
         }
       }
@@ -543,6 +584,125 @@ export function attachManifestWithinBudget(basePayload, attachment, maxBytes = M
     return basePayload;
   }
   const candidate = { ...basePayload, streamManifest: attachment };
+  if (utf8JsonByteLength(candidate) <= maxBytes) {
+    return candidate;
+  }
+  return basePayload;
+}
+
+/**
+ * 清洗浏览器经 `webRequest.onBeforeSendHeaders` 实际发出的 `Cookie` 请求头字符串：
+ * 逐条过滤控制字符、非可见 ASCII（避免单条中文 Cookie 导致桌面端整条请求头校验失败）与空名项。
+ *
+ * @param {string | null | undefined} rawHeader
+ * @returns {string}
+ */
+export function sanitizeCapturedCookieHeader(rawHeader) {
+  if (typeof rawHeader !== "string" || !rawHeader.trim()) {
+    return "";
+  }
+  const validPairs = [];
+  for (const part of rawHeader.split(";")) {
+    if (HEADER_CONTROL_CHAR_RE.test(part)) continue;
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = trimmed.slice(0, eqIdx).trim();
+    const value = trimmed.slice(eqIdx + 1).trim();
+    if (
+      !name ||
+      /[;=]/.test(name) ||
+      !VISIBLE_ASCII_COOKIE_NAME_RE.test(name) ||
+      !VISIBLE_ASCII_COOKIE_VALUE_RE.test(value)
+    ) {
+      continue;
+    }
+    validPairs.push(`${name}=${value}`);
+  }
+  return validPairs.join("; ");
+}
+
+/**
+ * 仅保留与浏览器实发 `Cookie` 请求头中 `(name, value)` 一致的结构化 Cookie 元信息，
+ * 确保传给桌面端的域作用域 Cookie 严格不超出浏览器实际发送范围。
+ *
+ * @param {Array<Record<string, any>>} structuredCookies
+ * @param {string} cookieHeader
+ * @returns {Array<Record<string, any>>}
+ */
+export function matchScopedCookiesToHeader(structuredCookies, cookieHeader) {
+  if (!Array.isArray(structuredCookies) || structuredCookies.length === 0 || !cookieHeader) {
+    return [];
+  }
+  const remainingCounts = new Map();
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = trimmed.slice(0, eqIdx).trim();
+    const value = trimmed.slice(eqIdx + 1).trim();
+    if (name) {
+      const key = `${name}\u0000${value}`;
+      remainingCounts.set(key, (remainingCounts.get(key) || 0) + 1);
+    }
+  }
+  if (remainingCounts.size === 0) {
+    return [];
+  }
+  // 同名同值冲突时按最窄作用域优先：host-only > 更具体域名 > 更长路径，防止未发送的宽域 Cookie 混入扩大作用域
+  const ranked = structuredCookies
+    .filter((c) => c && typeof c.name === "string" && typeof c.value === "string")
+    .slice()
+    .sort((a, b) => {
+      const aHostOnly = !String(a.domain || "").startsWith(".");
+      const bHostOnly = !String(b.domain || "").startsWith(".");
+      if (aHostOnly !== bHostOnly) return aHostOnly ? -1 : 1;
+      const aDomLen = String(a.domain || "").replace(/^\.+/, "").length;
+      const bDomLen = String(b.domain || "").replace(/^\.+/, "").length;
+      if (aDomLen !== bDomLen) return bDomLen - aDomLen;
+      return String(b.path || "/").length - String(a.path || "/").length;
+    });
+  const out = [];
+  for (const c of ranked) {
+    const key = `${c.name}\u0000${c.value}`;
+    const left = remainingCounts.get(key) || 0;
+    if (left <= 0) continue;
+    remainingCounts.set(key, left - 1);
+    out.push(c);
+  }
+  return out;
+}
+
+/**
+ * 在单条下载交接负载上按帧大小预算（960 KiB < 1 MiB）可选附加结构化 `cookies` 域作用域信息。
+ * 若宿主未声明 `scopedCookies` 能力或附加后超出帧预算，自动省略，保持与旧版桌面端 100% 兼容。
+ *
+ * @param {Record<string, any>} basePayload
+ * @param {Array<Record<string, any>> | null | undefined} scopedCookies
+ * @param {{ scopedCookies?: boolean } | null | undefined} hostCapabilities
+ * @param {number} [maxBytes]
+ * @returns {Record<string, any>}
+ */
+export function attachScopedCookiesWithinBudget(
+  basePayload,
+  scopedCookies,
+  hostCapabilities,
+  maxBytes = MAX_BATCH_FRAME_BYTES,
+) {
+  if (!hostCapabilities?.scopedCookies || !Array.isArray(scopedCookies) || scopedCookies.length === 0) {
+    return basePayload;
+  }
+  const compact = scopedCookies.map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path || "/",
+    secure: Boolean(c.secure),
+    session: Boolean(c.session),
+    expirationDate: !c.session && Number.isFinite(c.expirationDate) ? c.expirationDate : null,
+  }));
+  const candidate = { ...basePayload, cookies: compact };
   if (utf8JsonByteLength(candidate) <= maxBytes) {
     return candidate;
   }
